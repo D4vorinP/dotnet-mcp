@@ -16,6 +16,26 @@ public static class DotNetCommandExecutor
 
     internal static readonly AsyncLocal<string?> WorkingDirectoryOverride = new();
 
+    internal const string MaxCpuCountEnvironmentVariable = "DOTNET_MCP_MAXCPUCOUNT";
+
+    private static readonly string[] MSBuildCommands = ["build", "test", "publish", "pack", "clean"];
+
+    /// <summary>
+    /// Caps MSBuild parallelism for commands that run MSBuild. The dotnet CLI always passes a bare
+    /// -maxcpucount (all cores) and a Directory.Build.rsp cannot override it, so the cap has to be
+    /// appended to the command line, where the last switch wins.
+    /// </summary>
+    internal static string ApplyMaxCpuCount(string arguments, string? maxCpuCount)
+    {
+        if (!int.TryParse(maxCpuCount, out var count) || count < 1)
+            return arguments;
+
+        var command = arguments.Split(' ', 2)[0];
+        return MSBuildCommands.Contains(command, StringComparer.OrdinalIgnoreCase)
+            ? $"{arguments} -maxcpucount:{count}"
+            : arguments;
+    }
+
     /// <summary>
     /// Execute a dotnet command with full output handling, logging, and truncation support.
     /// </summary>
@@ -27,6 +47,7 @@ public static class DotNetCommandExecutor
     /// <returns>Combined output, error, and exit code information</returns>
     public static async Task<string> ExecuteCommandAsync(string arguments, ILogger? logger = null, bool unsafeOutput = false, CancellationToken cancellationToken = default, string? workingDirectory = null)
     {
+        arguments = ApplyMaxCpuCount(arguments, Environment.GetEnvironmentVariable(MaxCpuCountEnvironmentVariable));
         logger?.LogDebug("Executing: dotnet {Arguments}", arguments);
 
         workingDirectory ??= WorkingDirectoryOverride.Value;
