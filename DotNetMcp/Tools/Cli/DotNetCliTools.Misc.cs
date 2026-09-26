@@ -183,6 +183,7 @@ public sealed partial class DotNetCliTools
         result.AppendLine("  • dotnet_project (action: Clean) - confirms before deleting build artifacts");
         result.AppendLine("  • dotnet_solution (action: Remove) - confirms before removing projects from solution");
         result.AppendLine("  Clients that do not support elicitation proceed without a confirmation prompt.");
+        result.AppendLine("  Set DOTNET_MCP_CONFIRM_DESTRUCTIVE=false to proceed without it on any client.");
         result.AppendLine();
 
         result.AppendLine("SAMPLING (AI-Assisted Error Analysis):");

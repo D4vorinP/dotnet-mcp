@@ -512,7 +512,9 @@ public sealed partial class DotNetCliTools
             return $"Error: {verbosityError}";
 
         // Request confirmation via elicitation when client supports it
-        if (server != null && server.ClientCapabilities?.Elicitation != null)
+        if (server != null && ShouldConfirmDestructive(
+                server.ClientCapabilities?.Elicitation != null,
+                Environment.GetEnvironmentVariable(ConfirmDestructiveEnvironmentVariable)))
         {
             var target = project ?? "the current project/solution";
             var elicitResult = await server.ElicitAsync(new ElicitRequestParams
