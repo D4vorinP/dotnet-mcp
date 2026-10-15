@@ -18,6 +18,10 @@ public static class DotNetCommandExecutor
 
     internal const string MaxCpuCountEnvironmentVariable = "DOTNET_MCP_MAXCPUCOUNT";
 
+    // dotnet test in Microsoft Testing Platform mode hands -maxcpucount to the test application, which
+    // rejects it as an unknown option (exit code 5), so a test run on MTP must go uncapped.
+    internal static readonly AsyncLocal<bool> SkipMaxCpuCount = new();
+
     private static readonly string[] MSBuildCommands = ["build", "test", "publish", "pack", "clean"];
 
     /// <summary>
@@ -47,7 +51,8 @@ public static class DotNetCommandExecutor
     /// <returns>Combined output, error, and exit code information</returns>
     public static async Task<string> ExecuteCommandAsync(string arguments, ILogger? logger = null, bool unsafeOutput = false, CancellationToken cancellationToken = default, string? workingDirectory = null)
     {
-        arguments = ApplyMaxCpuCount(arguments, Environment.GetEnvironmentVariable(MaxCpuCountEnvironmentVariable));
+        if (!SkipMaxCpuCount.Value)
+            arguments = ApplyMaxCpuCount(arguments, Environment.GetEnvironmentVariable(MaxCpuCountEnvironmentVariable));
         logger?.LogDebug("Executing: dotnet {Arguments}", arguments);
 
         workingDirectory ??= WorkingDirectoryOverride.Value;

@@ -1263,6 +1263,8 @@ public sealed partial class DotNetCliTools
             }
         }
 
+        DotNetCommandExecutor.SkipMaxCpuCount.Value = effectiveRunner == TestRunner.MicrosoftTestingPlatform;
+
         // Build the command
         var args = new StringBuilder("test");
         
