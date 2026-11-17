@@ -8,14 +8,18 @@ This project is an **MCP (Model Context Protocol) server** that integrates with 
 
 ## Key Technologies
 
-- **.NET 10.0**: The latest version of .NET (LTS - Long Term Support)
-- **Model Context Protocol SDK**: Version 1.0.0
+- **.NET 10.0 and .NET 11.0 RC3 or GA**: Dual-targeted server and tests; `global.json` specifies an RC3 SDK minimum with `latestPatch` roll-forward within 11.0.1xx. Shared CI setup automatically installs GA when published; exact-RC3 regression/package lanes remain pinned.
+- **Model Context Protocol SDK**: Version 2.0.0, with matching `ModelContextProtocol.Extensions.Tasks`
 - **Stdio Transport**: Communication via standard input/output
 - **Microsoft.Extensions.Hosting**: For application lifecycle management
-- **Microsoft.TemplateEngine.\***: Direct integration with .NET Template Engine (v10.0.101)
-- **Microsoft.Build.\***: MSBuild integration for framework validation (v18.0.2)
+- **Microsoft.TemplateEngine.\***: v10.0.403 for `net10.0`, v11.0.100-rc.3.26522.148 for `net11.0`; keep dependency groups target-specific
+- **Microsoft.Build.\***: MSBuild integration for framework validation (v18.9.6)
+
+`NuGet.Config` adds the public `dotnet-tools` feed for RC3's NuGet 8 dependencies. Packaged tools include those dependencies and do not require the feed at installation. Both targets expose the same MCP tools, and project defaults remain .NET 10 LTS. `RollForward=Minor` does not permit backward or cross-major runtime selection. Verify generated runtimeconfigs and packaged tool execution, not just project builds.
 
 ## Architecture
+
+The stdio server supports MCP 2026-07-28 and legacy initialization. Register Tasks through `WithTasks` using the extension's shared store; do not restore obsolete `ToolTaskSupport` attributes or advertise legacy experimental Tasks. Preserve `InputRequiredException` and cancellation through tool filters. Current-protocol logging requires a per-request log level, and client-dependent capability flags must use request-scoped context. Governance must remain fail-closed; see `doc/mcp-governance.md` for the existing full-catalog scanner restriction.
 
 The server uses a **hybrid architecture**:
 1. **SDK Integration** - For metadata, discovery, and validation (Template Engine, MSBuild)
@@ -94,15 +98,14 @@ dotnet build /path/to/dotnet-mcp/DotNetMcp/DotNetMcp.csproj
 ### Testing Changes
 
 After making code changes:
-1. Build with full path: `dotnet build --project [full path to .csproj]`
+1. Build both targets with full path: `dotnet build [full path to .csproj]`
 2. Check for compilation errors
 3. Test the MCP server manually if significant changes were made
 
 When running tests:
 
-- Use `dotnet test --project ...` to run a specific test project.
-  - Do not pass a `.csproj` as a positional argument; `dotnet test` will warn: `Specifying a project for 'dotnet test' should be via '--project'`.
-- Use `dotnet test --solution ...` to run from the solution.
+- Run this repository's tests with `dotnet test --solution DotNetMcp.slnx`. The pinned .NET 11 RC3 SDK has a `--project` discovery regression; solution discovery runs both target frameworks without changing test selectors.
+- For other projects, MTP supports `--project ...`; do not pass a `.csproj` as a positional argument.
 - Use Microsoft Testing Platform filters after `--` (for example `--filter-class ...`).
 
 ## SDK Integration Patterns
@@ -260,8 +263,8 @@ Framework validation and information.
   - 703 passing tests covering all 74 MCP tools
   - MCP conformance tests validate protocol compliance
   - See [doc/testing.md](../doc/testing.md) for details
-- **Build the project**: `dotnet build --project [full path to .csproj]`
-- **Run the server**: `dotnet run --project [full path to .csproj]`
+- **Build the project**: `dotnet build [full path to .csproj]`
+- **Run the server**: `dotnet run --framework net11.0 --project [full path to .csproj]` (or `net10.0`)
 - **Manual testing**: Test with MCP Inspector or Claude Desktop
 - Verify all commands work with various parameter combinations
 - **Test SDK integration**: Try the new template and framework info tools

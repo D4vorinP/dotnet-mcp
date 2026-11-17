@@ -1,9 +1,10 @@
 using DotNetMcp;
-using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Client;
+using ModelContextProtocol.Extensions.Tasks;
 using ModelContextProtocol.Protocol;
 using Xunit;
 
@@ -45,7 +46,7 @@ public class McpConformanceTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         // Start the dotnet-mcp server using stdio transport
-        var serverPath = GetServerExecutablePath();
+        var serverPath = TestServerCommand.Get();
 
         _output.WriteLine($"[MCP] Conformance server command: {serverPath.command} {string.Join(" ", serverPath.arguments)}");
 
@@ -60,7 +61,8 @@ public class McpConformanceTests : IAsyncLifetime
         
         // Connect to the server and perform handshake
         _client = await McpClient.CreateAsync(
-            transport,
+            new PerRequestLoggingTransport(transport),
+            new() { DiscoverProbeTimeout = TimeSpan.FromSeconds(30) },
             loggerFactory: _loggerFactory,
             cancellationToken: TestContext.Current.CancellationToken);
 
@@ -116,15 +118,15 @@ public class McpConformanceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Server_ShouldRespondToPing()
+    public async Task Server_CurrentProtocol_ShouldRejectRemovedPing()
     {
         // Arrange
         Assert.NotNull(_client);
 
         // Act
-        await _client.PingAsync(cancellationToken: TestContext.Current.CancellationToken);
-
-        // Assert - if no exception, ping succeeded
+        var error = await Assert.ThrowsAsync<McpProtocolException>(
+            async () => await _client.PingAsync(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(McpErrorCode.MethodNotFound, error.ErrorCode);
     }
 
     #endregion
@@ -165,8 +167,7 @@ public class McpConformanceTests : IAsyncLifetime
             Assert.NotNull(tool.Description);
             Assert.NotEmpty(tool.Description);
             
-            // InputSchema should be present - it's a JsonElement value type so just access it
-            _ = tool.ProtocolTool.InputSchema;
+            Assert.Equal(JsonValueKind.Object, tool.ProtocolTool.InputSchema.ValueKind);
         }
     }
 
@@ -289,7 +290,7 @@ public class McpConformanceTests : IAsyncLifetime
         var tools = await _client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken);
 
         // Assert - Read-only tools should have ReadOnlyHint = true in protocol response
-        var readOnlyToolNames = new[] { "dotnet_help", "dotnet_server_capabilities", "dotnet_server_info" };
+        var readOnlyToolNames = new[] { "dotnet_sdk_query", "dotnet_project_query", "dotnet_server_metrics_query", "dotnet_server_capabilities", "dotnet_server_info" };
         foreach (var toolName in readOnlyToolNames)
         {
             var tool = tools.FirstOrDefault(t => t.Name == toolName);
@@ -299,6 +300,8 @@ public class McpConformanceTests : IAsyncLifetime
             Assert.NotNull(annotations);
             Assert.True(annotations.ReadOnlyHint, $"{toolName} should have ReadOnlyHint = true");
             Assert.True(annotations.IdempotentHint, $"{toolName} should have IdempotentHint = true");
+            Assert.False(annotations.DestructiveHint);
+            Assert.False(annotations.OpenWorldHint);
         }
     }
 
@@ -322,6 +325,8 @@ public class McpConformanceTests : IAsyncLifetime
             "dotnet_dev_certs", // CertificateClean/SecretsClear actions
             "dotnet_ef",        // DatabaseDrop action
             "dotnet_sdk",       // ConfigureGlobalJson action (writes global.json)
+            "dotnet_server_metrics", // Resets delete in-memory counters
+            "dotnet_help",      // CLI initialization and external command execution
         };
         foreach (var toolName in destructiveToolNames)
         {
@@ -331,6 +336,9 @@ public class McpConformanceTests : IAsyncLifetime
             var annotations = tool.ProtocolTool.Annotations;
             Assert.NotNull(annotations);
             Assert.True(annotations.DestructiveHint, $"{toolName} should have DestructiveHint = true");
+            Assert.False(annotations.ReadOnlyHint);
+            Assert.False(annotations.IdempotentHint);
+            Assert.Equal(toolName != "dotnet_server_metrics", annotations.OpenWorldHint);
         }
     }
 
@@ -433,6 +441,8 @@ public class McpConformanceTests : IAsyncLifetime
         // Assert
         Assert.NotNull(result);
         Assert.Null(result.IsError);
+        Assert.Equal("Info", result.StructuredContent!.Value.GetProperty("action").GetString());
+        Assert.Equal(result.GetText(), result.StructuredContent.Value.GetProperty("text").GetString());
         
         var textContent = result.Content.OfType<TextContentBlock>().FirstOrDefault();
         Assert.NotNull(textContent);
@@ -440,6 +450,26 @@ public class McpConformanceTests : IAsyncLifetime
         
         // Should contain SDK information
         Assert.Contains(".NET", textContent.Text);
+    }
+
+    [Fact]
+    public async Task Server_Metrics_CountsReturnedApplicationErrorsAsFailures()
+    {
+        Assert.NotNull(_client);
+        await _client.CallToolAsync("dotnet_server_metrics",
+            new Dictionary<string, object?> { ["action"] = "Reset" },
+            cancellationToken: TestContext.Current.CancellationToken);
+        var failure = await _client.CallToolAsync("dotnet_sdk",
+            new Dictionary<string, object?> { ["action"] = "SearchTemplates" },
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(failure.IsError);
+        Assert.False(failure.StructuredContent!.Value.GetProperty("success").GetBoolean());
+        var metrics = await _client.CallToolAsync("dotnet_server_metrics",
+            new Dictionary<string, object?> { ["action"] = "Get" },
+            cancellationToken: TestContext.Current.CancellationToken);
+        var sdkMetrics = metrics.StructuredContent!.Value.GetProperty("toolMetrics").GetProperty("dotnet_sdk");
+        Assert.Equal(1, sdkMetrics.GetProperty("failureCount").GetInt64());
+        Assert.Equal(0, sdkMetrics.GetProperty("successCount").GetInt64());
     }
 
     #endregion
@@ -538,22 +568,67 @@ public class McpConformanceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Server_SubscribeToResource_ShouldSucceed()
+    public async Task Server_CurrentProtocol_ShouldRejectLegacyResourceSubscription()
     {
         // Arrange
         Assert.NotNull(_client);
 
         // Act — subscribe to a known resource URI; the server must accept the request
-        var registration = await _client.SubscribeToResourceAsync(
-            "dotnet://templates",
-            (_, _) => ValueTask.CompletedTask,
-            cancellationToken: TestContext.Current.CancellationToken);
+        var error = await Assert.ThrowsAsync<McpProtocolException>(
+            async () => await _client.SubscribeToResourceAsync(
+                "dotnet://templates",
+                (_, _) => ValueTask.CompletedTask,
+                cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(McpErrorCode.MethodNotFound, error.ErrorCode);
+        Assert.Contains("subscriptions/listen", error.Message);
+    }
 
-        // Assert — no exception means the server accepted the subscription
-        Assert.NotNull(registration);
-
-        // Cleanup
-        await registration.DisposeAsync();
+    [Fact]
+    public async Task Server_CurrentResourceSubscription_DeliversUpdatesAfterAcknowledgement()
+    {
+        Assert.NotNull(_client);
+        var acknowledged = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updated = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var updateHandler = _client.RegisterNotificationHandler(
+            NotificationMethods.ResourceUpdatedNotification,
+            (notification, _) =>
+            {
+                updated.TrySetResult(notification.Params?.DeepClone());
+                return ValueTask.CompletedTask;
+            });
+        await using var handler = _client.RegisterNotificationHandler(
+            NotificationMethods.SubscriptionsAcknowledgedNotification,
+            (notification, _) =>
+            {
+                acknowledged.TrySetResult(notification.Params?.DeepClone());
+                return ValueTask.CompletedTask;
+            });
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var listening = _client.SendRequestAsync(new()
+        {
+            Id = new RequestId("resource-subscription"),
+            Method = RequestMethods.SubscriptionsListen,
+            Params = JsonSerializer.SerializeToNode(new SubscriptionsListenRequestParams
+            {
+                Notifications = new() { ResourceSubscriptions = ["dotnet://templates"] }
+            }, McpJsonUtilities.DefaultOptions)
+        }, cancellation.Token);
+        try
+        {
+            var result = await acknowledged.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal("dotnet://templates", result!["notifications"]!["resourceSubscriptions"]![0]!.GetValue<string>());
+            await _client.CallToolAsync("dotnet_sdk",
+                new Dictionary<string, object?> { ["action"] = "ClearTemplateCache" },
+                cancellationToken: TestContext.Current.CancellationToken);
+            var update = await updated.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal("dotnet://templates", update!["uri"]!.GetValue<string>());
+            Assert.Equal("resource-subscription", update["_meta"]![MetaKeys.SubscriptionId]!.GetValue<string>());
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => listening);
+        }
     }
 
     #endregion
@@ -789,23 +864,20 @@ public class McpConformanceTests : IAsyncLifetime
 
     #region MCP Task Support Tests
 
-    // Task support is enabled: MCP SDK v1.2.0 fixed the DI scope lifetime bug (#1430).
-    // InMemoryMcpTaskStore is registered, so tool calls with TaskSupport = Optional
-    // can run as background tasks.
-
     [Fact]
-    public void Server_ShouldAdvertiseTasksCapability_WhenTaskStoreRegistered()
+    public void Server_ShouldAdvertiseTasksCapability_WhenTasksExtensionRegistered()
     {
         // Arrange
         Assert.NotNull(_client);
 
-        // Assert - task store is registered so tasks capability is advertised
+        // WithTasks advertises the extension independently of application DI registration.
         Assert.NotNull(_client.ServerCapabilities);
-        Assert.NotNull(_client.ServerCapabilities.Tasks);
+        Assert.NotNull(_client.ServerCapabilities.Extensions);
+        Assert.Contains(TasksProtocol.ExtensionId, _client.ServerCapabilities.Extensions.Keys);
     }
 
     [Fact]
-    public async Task Server_DotnetProject_ShouldDeclareTaskSupportOptional()
+    public async Task Server_DotnetProject_ShouldNotAdvertiseLegacyTaskMetadata()
     {
         // Arrange
         Assert.NotNull(_client);
@@ -814,20 +886,17 @@ public class McpConformanceTests : IAsyncLifetime
         var tools = await _client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken);
         var projectTool = tools.FirstOrDefault(t => t.Name == "dotnet_project");
 
-        // Assert - the tool attribute declares TaskSupport = Optional
         Assert.NotNull(projectTool);
-        var execution = projectTool.ProtocolTool.Execution;
-        Assert.NotNull(execution);
-        Assert.Equal(ModelContextProtocol.Protocol.ToolTaskSupport.Optional, execution.TaskSupport);
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(projectTool.ProtocolTool));
+        Assert.False(json.RootElement.TryGetProperty("execution", out _));
     }
 
     [Fact]
-    public async Task Server_DotnetProject_ShouldWorkWithTaskStore()
+    public async Task Server_DotnetProject_ShouldCallInlineWithTasksEnabled()
     {
-        // Arrange - verify tools work reliably with task store registered
         Assert.NotNull(_client);
 
-        // Act - tool call (task store is present; SDK may run as task or inline)
+        // Ordinary calls never create tasks, even when the extension is registered.
         var result = await _client.CallToolAsync(
             "dotnet_project",
             new Dictionary<string, object?>
@@ -841,6 +910,33 @@ public class McpConformanceTests : IAsyncLifetime
         // the call itself should not throw ObjectDisposedException)
         Assert.NotNull(result);
         Assert.NotEmpty(result.Content);
+        Assert.Equal("complete", result.ResultType);
+    }
+
+    [Fact]
+    public async Task Server_TaskCapability_ShouldCompleteAnOptedInCall()
+    {
+        Assert.NotNull(_client);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var response = await _client.CallToolAsTaskAsync(new() { Name = "dotnet_server_capabilities" }, timeout.Token);
+        Assert.True(response.IsTask);
+        Assert.Null(response.Result);
+        Assert.Equal("task", response.TaskCreated!.ResultType);
+
+        GetTaskResult state;
+        do
+        {
+            state = await _client.GetTaskAsync(response.TaskCreated.TaskId, timeout.Token);
+            if (state is WorkingTaskResult)
+                await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+        } while (state is WorkingTaskResult);
+
+        var completed = Assert.IsType<CompletedTaskResult>(state);
+        var result = completed.Result.Deserialize<CallToolResult>();
+        Assert.NotNull(result);
+        Assert.NotEqual(true, result.IsError);
+        Assert.True(Assert.IsType<JsonElement>(result.StructuredContent).GetProperty("supports").GetProperty("asyncTasks").GetBoolean());
     }
 
     #endregion
@@ -848,12 +944,32 @@ public class McpConformanceTests : IAsyncLifetime
     #region OutputSchema Declaration Tests
 
     [Fact]
+    public async Task Server_QueryRejection_IsAnErrorAndIsRecordedAsFailure()
+    {
+        Assert.NotNull(_client);
+        var rejected = await _client.CallToolAsync("dotnet_server_metrics_query",
+            new Dictionary<string, object?> { ["action"] = (int)DotNetMcp.Actions.DotnetServerMetricsAction.Reset },
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(rejected.IsError);
+        Assert.Contains("Invalid action", rejected.GetText());
+
+        var snapshot = await _client.CallToolAsync("dotnet_server_metrics_query",
+            new Dictionary<string, object?> { ["action"] = "Get" },
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.NotEqual(true, snapshot.IsError);
+        var content = Assert.IsType<JsonElement>(snapshot.StructuredContent);
+        var metric = content.GetProperty("toolMetrics").GetProperty("dotnet_server_metrics_query");
+        Assert.Equal(1, metric.GetProperty("failureCount").GetInt64());
+        Assert.Equal(0, metric.GetProperty("successCount").GetInt64());
+    }
+
+    [Fact]
     public async Task Server_ToolList_StructuredTools_HaveOutputSchema()
     {
         // Arrange
         Assert.NotNull(_client);
 
-        // These tools declare UseStructuredContent = true + OutputSchemaType so clients
+        // These tools declare typed or composed schemas so clients
         // know the JSON response shape at discovery time without calling the tool first.
         var toolsWithOutputSchema = new[]
         {
@@ -881,6 +997,8 @@ public class McpConformanceTests : IAsyncLifetime
             var schemaJson = tool.ProtocolTool.OutputSchema!.Value.ToString();
             Assert.NotEmpty(schemaJson);
             Assert.Contains("properties", schemaJson);
+            if (toolName is "dotnet_sdk" or "dotnet_server_metrics")
+                Assert.True(tool.ProtocolTool.OutputSchema.Value.TryGetProperty("anyOf", out _));
         }
     }
 
@@ -979,6 +1097,24 @@ public class McpConformanceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Server_Metrics_OutputSchema_DescribesActionPayloads()
+    {
+        Assert.NotNull(_client);
+        var tools = await _client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var schema = tools.Single(tool => tool.Name == "dotnet_server_metrics").ProtocolTool.OutputSchema!.Value;
+        Assert.Equal("object", schema.GetProperty("type").GetString());
+        Assert.Equal(5, schema.GetProperty("anyOf").GetArrayLength());
+        var json = schema.GetRawText();
+        Assert.Contains("toolMetrics", json);
+        Assert.Contains("totalInvocations", json);
+        Assert.Contains("workflowTokenSavings", json);
+        Assert.Contains("ApplicationErrorResult", json);
+        Assert.Contains("ErrorResponse", json);
+        Assert.Contains("success", json);
+        Assert.DoesNotContain("structuredContent", json);
+    }
+
+    [Fact]
     public async Task Server_DotnetSolution_OutputSchema_ContainsProjectsField()
     {
         // Arrange
@@ -1018,6 +1154,68 @@ public class McpConformanceTests : IAsyncLifetime
 
     #region MCP Logging Notification Tests
 
+    [Theory]
+    [InlineData("2026-07-28", "Clean")]
+    [InlineData("2025-11-25", "Clean")]
+    [InlineData("2026-07-28", "Remove")]
+    [InlineData("2025-11-25", "Remove")]
+    [InlineData("2026-07-28", "DatabaseDrop")]
+    [InlineData("2025-11-25", "DatabaseDrop")]
+    [InlineData("2026-07-28", "CertificateClean")]
+    [InlineData("2025-11-25", "CertificateClean")]
+    [InlineData("2026-07-28", "SecretsRemove")]
+    [InlineData("2025-11-25", "SecretsRemove")]
+    [InlineData("2026-07-28", "SecretsClear")]
+    [InlineData("2025-11-25", "SecretsClear")]
+    public async Task Server_ConfirmationControlFlow_ReachesSdk(string protocol, string action)
+    {
+        var executable = TestServerCommand.Get();
+        var confirmations = 0;
+        await using var client = await McpClient.CreateAsync(
+            new StdioClientTransport(new()
+            {
+                Command = executable.command,
+                Arguments = executable.arguments,
+                Name = "dotnet-mcp-confirmation-test"
+            }),
+            new()
+            {
+                ProtocolVersion = protocol,
+                Handlers = new()
+                {
+                    ElicitationHandler = (_, _) =>
+                    {
+                        Interlocked.Increment(ref confirmations);
+                        return ValueTask.FromResult(new ElicitResult { Action = "decline" });
+                    }
+                }
+            },
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.NotEmpty(await client.ListToolsAsync(cancellationToken: TestContext.Current.CancellationToken));
+        var tool = action switch
+        {
+            "Clean" => "dotnet_project",
+            "Remove" => "dotnet_solution",
+            "DatabaseDrop" => "dotnet_ef",
+            _ => "dotnet_dev_certs"
+        };
+        var result = await client.CallToolAsync(tool,
+            new Dictionary<string, object?>
+            {
+                ["action"] = action,
+                [action == "Clean" ? "project" : "solution"] = action == "Clean" ? "missing.csproj" : "missing.sln",
+                ["projects"] = new[] { "missing.csproj" },
+                ["force"] = true,
+                ["key"] = "Example:Key"
+            },
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(1, confirmations);
+        Assert.Contains($"{action} operation cancelled.", result.GetText());
+        Assert.DoesNotContain("Internal error", result.GetText());
+    }
+
+    // Logging is retained for stdio; current-protocol calls must opt in per request.
+#pragma warning disable MCP9005
     [Fact]
     public async Task Server_BuildAction_SendsMcpLoggingNotification()
     {
@@ -1036,14 +1234,17 @@ public class McpConformanceTests : IAsyncLifetime
         // Act - invoke Build with "nonexistent.csproj".
         // ValidateProjectPath accepts any path with a valid extension, so validation passes,
         // the logging notification fires, and then dotnet build fails at runtime.
-        await _client.CallToolAsync(
-            "dotnet_project",
-            new Dictionary<string, object?>
+        await _client.SendRequestAsync(new()
+        {
+            Id = new RequestId("build-with-logging"),
+            Method = RequestMethods.ToolsCall,
+            Params = new JsonObject
             {
-                ["action"] = "Build",
-                ["project"] = "nonexistent.csproj"
+                ["name"] = "dotnet_project",
+                ["arguments"] = new JsonObject { ["action"] = "Build", ["project"] = "nonexistent.csproj" }
             },
-            cancellationToken: TestContext.Current.CancellationToken);
+            Context = new() { LogLevel = LoggingLevel.Info }
+        }, TestContext.Current.CancellationToken);
 
         // Give async notification delivery a short grace period
         var notifyTask = notificationReceived.Task;
@@ -1074,14 +1275,17 @@ public class McpConformanceTests : IAsyncLifetime
         // Act - invoke Restore with "nonexistent.csproj".
         // ValidateProjectPath accepts any path with a valid extension, so validation passes,
         // the logging notification fires, and then dotnet restore fails at runtime.
-        await _client.CallToolAsync(
-            "dotnet_project",
-            new Dictionary<string, object?>
+        await _client.SendRequestAsync(new()
+        {
+            Id = new RequestId("restore-with-logging"),
+            Method = RequestMethods.ToolsCall,
+            Params = new JsonObject
             {
-                ["action"] = "Restore",
-                ["project"] = "nonexistent.csproj"
+                ["name"] = "dotnet_project",
+                ["arguments"] = new JsonObject { ["action"] = "Restore", ["project"] = "nonexistent.csproj" }
             },
-            cancellationToken: TestContext.Current.CancellationToken);
+            Context = new() { LogLevel = LoggingLevel.Info }
+        }, TestContext.Current.CancellationToken);
 
         var notifyTask = notificationReceived.Task;
         var delayTask = Task.Delay(2000, TestContext.Current.CancellationToken);
@@ -1091,6 +1295,7 @@ public class McpConformanceTests : IAsyncLifetime
             "Expected at least one MCP logging notification (notifications/message) " +
             "to be delivered when invoking dotnet_project Restore.");
     }
+#pragma warning restore MCP9005
 
     #endregion
 
@@ -1100,45 +1305,5 @@ public class McpConformanceTests : IAsyncLifetime
     /// Gets the path to the dotnet-mcp server executable for testing.
     /// This finds the compiled DotNetMcp binary in the same configuration as the test project.
     /// </summary>
-    private static (string command, string[] arguments) GetServerExecutablePath()
-    {
-        // The test binary is in: DotNetMcp.Tests/bin/{Configuration}/{Framework}/
-        // The server binary is in: DotNetMcp/bin/{Configuration}/{Framework}/
-        var testBinaryDir = AppContext.BaseDirectory;
-        var configuration = Path.GetFileName(Path.GetDirectoryName(testBinaryDir.TrimEnd(Path.DirectorySeparatorChar))!);
-        var targetFramework = Path.GetFileName(testBinaryDir.TrimEnd(Path.DirectorySeparatorChar));
-        
-        var serverBinaryDir = Path.GetFullPath(
-            Path.Join(testBinaryDir, "..", "..", "..", "..", "DotNetMcp", "bin", configuration, targetFramework));
-
-        if (!Directory.Exists(serverBinaryDir))
-        {
-            throw new DirectoryNotFoundException(
-                $"Server binary directory not found at: {serverBinaryDir}. " +
-                $"Make sure DotNetMcp project is built before running conformance tests.");
-        }
-
-        // Determine the appropriate command and arguments based on platform
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            var exePath = Path.Join(serverBinaryDir, "DotNetMcp.exe");
-            if (!File.Exists(exePath))
-            {
-                throw new FileNotFoundException($"Server executable not found at: {exePath}");
-            }
-            return (exePath, Array.Empty<string>());
-        }
-        else
-        {
-            // On Unix-like systems, use 'dotnet' to run the DLL
-            var dllPath = Path.Join(serverBinaryDir, "DotNetMcp.dll");
-            if (!File.Exists(dllPath))
-            {
-                throw new FileNotFoundException($"Server assembly not found at: {dllPath}");
-            }
-            return ("dotnet", new[] { dllPath });
-        }
-    }
-
     #endregion
 }

@@ -47,9 +47,9 @@ public sealed class DotNetResources
 
     // Static cache managers for SDK and Runtime info (300 second TTL by default)
     private static readonly CachedResourceManager<List<SdkInfo>> _sdkCacheManager =
-        new("SDK", defaultTtlSeconds: 300);
+        new("SDK");
     private static readonly CachedResourceManager<List<RuntimeInfo>> _runtimeCacheManager =
-        new("Runtime", defaultTtlSeconds: 300);
+        new("Runtime");
     private static readonly CachedResourceManager<WorkspaceSnapshot> _workspaceCacheManager =
         new("Workspace", defaultTtlSeconds: 60);
 
@@ -139,19 +139,21 @@ public sealed class DotNetResources
         return int.TryParse(firstSegment, out major);
     }
 
-    internal static List<string> GetSupportedModernFrameworksForResources(IEnumerable<SdkInfo> installedSdks)
+    internal static List<string> GetSupportedModernFrameworksForResources(IEnumerable<SdkInfo> installedSdks, DateOnly? asOf = null)
     {
-        var supportedModernFrameworks = FrameworkHelper.GetSupportedModernFrameworks().ToList();
-
-        // Only surface preview TFMs when the corresponding SDK major version is installed.
-        // This avoids suggesting frameworks users can't actually target.
-        if (installedSdks.Any(sdk => TryGetSdkMajorVersion(sdk.Version, out var major) && major == 11))
-        {
-            supportedModernFrameworks.Insert(0, DotNetSdkConstants.TargetFrameworks.Net110);
-        }
-
-        return supportedModernFrameworks;
+        var hasNet11Sdk = installedSdks.Any(sdk => TryGetSdkMajorVersion(sdk.Version, out var major) && major == 11);
+        return FrameworkHelper.GetModernFrameworks(asOf ?? FrameworkHelper.EvaluationDate, includePreview: hasNet11Sdk).ToList();
     }
+
+    internal static FrameworkResourceData DescribeFrameworks(IEnumerable<SdkInfo> installedSdks, DateOnly asOf)
+        => new(
+            GetSupportedModernFrameworksForResources(installedSdks, asOf)
+                .Select(fw => ResourceFrameworkInfo.Describe(fw, asOf)).ToArray(),
+            FrameworkHelper.GetSupportedNetCoreFrameworks()
+                .Select(fw => ResourceFrameworkInfo.Describe(fw, asOf)).ToArray(),
+            FrameworkHelper.GetSupportedNetStandardFrameworks()
+                .Select(fw => ResourceFrameworkInfo.Describe(fw, asOf)).ToArray(),
+            FrameworkHelper.GetLatestRecommendedFramework(asOf), FrameworkHelper.GetLatestLtsFramework(asOf));
 
     public DotNetResources(ILogger<DotNetResources> logger)
     {
@@ -207,18 +209,14 @@ public sealed class DotNetResources
                 return await LoadSdksAsync(_logger);
             });
 
-            var responseData = new
-            {
-                sdks = entry.Data,
-                latestSdk = entry.Data.LastOrDefault()?.Version
-            };
+            var responseData = new SdkResourceData(entry.Data, entry.Data.LastOrDefault()?.Version);
 
             return _sdkCacheManager.GetJsonResponse(entry, responseData, DateTime.UtcNow);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error getting SDK information");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
     }
 
@@ -242,13 +240,13 @@ public sealed class DotNetResources
                 return ParseRuntimeListOutput(result);
             });
 
-            var responseData = new { runtimes = entry.Data };
+            var responseData = new RuntimeResourceData(entry.Data);
             return _runtimeCacheManager.GetJsonResponse(entry, responseData, DateTime.UtcNow);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error getting runtime information");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
     }
 
@@ -268,36 +266,19 @@ public sealed class DotNetResources
         {
             var templates = await TemplateEngineHelper.GetTemplatesCachedInternalAsync(forceReload: false, logger: _logger);
 
-            var templateList = templates.Select(t => new
-            {
-                name = t.Name,
-                shortNames = t.ShortNameList.ToArray(),
-                author = t.Author,
-                language = t.GetLanguage(),
-                type = t.GetTemplateType(),
-                description = t.Description,
-                parameters = t.ParameterDefinitions.Select(p => new
-                {
-                    name = p.Name,
-                    description = p.Description,
-                    dataType = p.DataType,
-                    defaultValue = p.DefaultValue
-                }).ToArray()
-            }).ToArray();
-
-            return JsonSerializer.Serialize(new { templates = templateList }, new JsonSerializerOptions { WriteIndented = true });
+            return ServerJson.SerializeResource(new TemplateResourceData(templates.ToArray()));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error getting template catalog");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
     }
 
     [McpServerResource(
         UriTemplate = "dotnet://frameworks",
         Name = "Framework Information",
-        Title = "Information about supported .NET frameworks (TFMs) including LTS status",
+        Title = "Information about known .NET frameworks (TFMs), release types, and support status",
         MimeType = "application/json")]
     [McpMeta("category", "framework")]
     [McpMeta("dataFormat", "json")]
@@ -308,52 +289,14 @@ public sealed class DotNetResources
         try
         {
             var sdkEntry = await _sdkCacheManager.GetOrLoadAsync(() => LoadSdksAsync(_logger));
-            var supportedModernFrameworks = GetSupportedModernFrameworksForResources(sdkEntry.Data);
+            var response = DescribeFrameworks(sdkEntry.Data, FrameworkHelper.EvaluationDate);
 
-            var modernFrameworks = supportedModernFrameworks
-                .Select(fw => new
-                {
-                    tfm = fw,
-                    description = FrameworkHelper.GetFrameworkDescription(fw),
-                    isLts = FrameworkHelper.IsLtsFramework(fw),
-                    isModernNet = true,
-                    version = FrameworkHelper.GetFrameworkVersion(fw)
-                }).ToArray();
-
-            var netCoreFrameworks = FrameworkHelper.GetSupportedNetCoreFrameworks()
-                .Select(fw => new
-                {
-                    tfm = fw,
-                    description = FrameworkHelper.GetFrameworkDescription(fw),
-                    isLts = FrameworkHelper.IsLtsFramework(fw),
-                    isNetCore = true,
-                    version = FrameworkHelper.GetFrameworkVersion(fw)
-                }).ToArray();
-
-            var netStandardFrameworks = FrameworkHelper.GetSupportedNetStandardFrameworks()
-                .Select(fw => new
-                {
-                    tfm = fw,
-                    description = FrameworkHelper.GetFrameworkDescription(fw),
-                    isNetStandard = true,
-                    version = FrameworkHelper.GetFrameworkVersion(fw)
-                }).ToArray();
-
-            var response = new
-            {
-                modernFrameworks,
-                netCoreFrameworks,
-                netStandardFrameworks,
-                latestRecommended = FrameworkHelper.GetLatestRecommendedFramework(),
-                latestLts = FrameworkHelper.GetLatestLtsFramework()
-            };
-
-            return JsonSerializer.Serialize(response, new JsonSerializerOptions { WriteIndented = true });
+            return ServerJson.SerializeResource(response);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error getting framework information");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
     }
 
@@ -382,43 +325,35 @@ public sealed class DotNetResources
         catch (IOException ex)
         {
             _logger.LogError(ex, "Error getting workspace snapshot");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogError(ex, "Error getting workspace snapshot");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
         catch (ArgumentException ex)
         {
             _logger.LogError(ex, "Error getting workspace snapshot");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
         catch (NotSupportedException ex)
         {
             _logger.LogError(ex, "Error getting workspace snapshot");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
         catch (XmlException ex)
         {
             _logger.LogError(ex, "Error getting workspace snapshot");
-            return JsonSerializer.Serialize(new { error = ex.Message });
+            return ServerJson.ResourceFailure(ex);
         }
     }
 
-    private static object ToWorkspaceSnapshotResourceData(WorkspaceSnapshot snapshot) => new
-    {
-        solution = snapshot.Solution,
-        projects = snapshot.Projects.Select(project => new
-        {
-            name = project.Name,
-            path = project.Path,
-            targetFrameworks = project.TargetFrameworks,
-            packageCount = project.PackageCount,
-            isTestProject = project.IsTestProject
-        }),
-        generatedAt = snapshot.GeneratedAt
-    };
+    private static WorkspaceResourceData ToWorkspaceSnapshotResourceData(WorkspaceSnapshot snapshot) => new(
+        snapshot.Solution,
+        snapshot.Projects.Select(project => new WorkspaceProjectResource(
+            project.Name, project.Path, project.TargetFrameworks, project.PackageCount, project.IsTestProject)).ToArray(),
+        snapshot.GeneratedAt);
 
     internal static WorkspaceSnapshot BuildWorkspaceSnapshot(string workspaceRoot)
     {

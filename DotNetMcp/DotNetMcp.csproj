@@ -2,16 +2,16 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <RollForward>Minor</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- Suppress CS1591 for missing XML comments on non-tool classes -->
     <!-- The source generator creates [Description] attributes from XML documentation for MCP tool methods -->
     <!-- CS1066 is now automatically suppressed by the SDK for MCP server methods -->
-    <!-- MCPEXP001: IMcpTaskStore and related task APIs are experimental in the MCP SDK -->
     <!-- CS1573: Parameter has no matching param tag - intentionally undocumented for framework-injected params (McpServer) -->
-    <NoWarn>$(NoWarn);CS1591;MCPEXP001;CS1573</NoWarn>
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
 
     <!-- NuGet Package Metadata -->
     <PackageId>Community.Mcp.DotNet</PackageId>
@@ -36,6 +36,27 @@
     <MinVerDefaultPreReleaseIdentifiers>alpha.0</MinVerDefaultPreReleaseIdentifiers>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <PackAsTool>false</PackAsTool>
+    <PublishDocumentationFile>false</PublishDocumentationFile>
+    <DefineConstants>$(DefineConstants);NATIVEAOT</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <Compile Remove="SdkIntegration\ProjectAnalysisHelper.cs" />
+  </ItemGroup>
+
+  <Target Name="ValidateNativeTarget" BeforeTargets="PrepareForBuild" Condition="'$(PublishAot)' == 'true'">
+    <Error Condition="'$(TargetFramework)' != 'net11.0' or '$(RuntimeIdentifier)' != 'win-x64'"
+           Text="Native publishing currently supports net11.0 / win-x64 only." />
+  </Target>
+
+  <Target Name="PublishSdkHelper" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true'">
+    <MSBuild Projects="$(MSBuildProjectDirectory)\..\DotNetMcp.SdkHelper\DotNetMcp.SdkHelper.csproj"
+             Targets="Restore;Publish"
+             Properties="Configuration=$(Configuration);TargetFramework=net11.0;RuntimeIdentifier=;PublishAot=false;PublishTrimmed=false;PublishSingleFile=false;SelfContained=false;PublishDir=$(PublishDir)sdk-helper\" />
+  </Target>
+
   <ItemGroup>
     <None Include="../README.md" Pack="true" PackagePath="/" />
     <!-- Keep the checked-in server.json as the source-of-truth (with placeholders), but pack a generated copy from obj/ that has the real version injected. -->
@@ -48,17 +69,31 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.AgentGovernance.Extensions.ModelContextProtocol" Version="4.0.0" />
-    <PackageReference Include="Microsoft.Build" Version="18.7.1" />
-    <PackageReference Include="Microsoft.Build.Utilities.Core" Version="18.7.1" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.9" />
-    <PackageReference Include="Microsoft.TemplateEngine.Abstractions" Version="10.0.301" />
-    <PackageReference Include="Microsoft.TemplateEngine.Edge" Version="10.0.301" />
-    <PackageReference Include="ModelContextProtocol" Version="1.4.0" />
-    <PackageReference Include="MinVer" Version="7.0.0">
+    <PackageReference Include="Microsoft.AgentGovernance.Extensions.ModelContextProtocol" Version="5.0.0" />
+    <PackageReference Include="Microsoft.Build" Version="18.9.6" Condition="'$(PublishAot)' != 'true'" />
+    <PackageReference Include="Microsoft.Build.Utilities.Core" Version="18.9.6" Condition="'$(PublishAot)' != 'true'" />
+    <PackageReference Include="ModelContextProtocol" Version="2.3.0" />
+    <PackageReference Include="ModelContextProtocol.Extensions.Apps" Version="2.3.0" />
+    <PackageReference Include="ModelContextProtocol.Extensions.Tasks" Version="2.3.0" />
+    <PackageReference Include="MinVer" Version="8.0.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <!-- MSBuild's framework property functions require a newer assembly than TemplateEngine brings in. -->
+    <PackageReference Include="NuGet.Frameworks" Version="7.9.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.14" />
+    <PackageReference Include="Microsoft.TemplateEngine.Abstractions" Version="10.0.403" />
+    <PackageReference Include="Microsoft.TemplateEngine.Edge" Version="10.0.403" Condition="'$(PublishAot)' != 'true'" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <PackageReference Include="NuGet.Frameworks" Version="8.0.0-rc.2448" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0-rc.3.26522.148" />
+    <PackageReference Include="Microsoft.TemplateEngine.Abstractions" Version="11.0.100-rc.3.26522.148" />
+    <PackageReference Include="Microsoft.TemplateEngine.Edge" Version="11.0.100-rc.3.26522.148" Condition="'$(PublishAot)' != 'true'" />
   </ItemGroup>
 
   <!-- Update server.json with current version before packing -->

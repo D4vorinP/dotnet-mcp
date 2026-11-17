@@ -18,7 +18,7 @@ Click to install in your preferred environment:
 [![VS Code Insiders - Install .NET MCP](https://img.shields.io/badge/VS_Code_Insiders-Install_.NET_MCP-24bfa5?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=dotnet-mcp&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22dnx%22%2C%22args%22%3A%5B%22Community.Mcp.DotNet%401.%2A%22%2C%22--yes%22%5D%7D&quality=insiders)
 [![Visual Studio - Install .NET MCP](https://img.shields.io/badge/Visual_Studio-Install_.NET_MCP-5C2D91?style=flat-square&logo=visualstudio&logoColor=white)](https://vs-open.link/mcp-install?%7B%22name%22%3A%22Community.Mcp.DotNet%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22dnx%22%2C%22args%22%3A%5B%22Community.Mcp.DotNet%401.%2A%22%2C%22--yes%22%5D%7D)
 
-> **Note**: Quick install requires .NET 10 SDK.
+> **Note**: Quick install requires the .NET 10 or .NET 11 SDK. Source builds require .NET 11 RC3 or a compatible GA SDK in the 11.0.1xx feature band.
 
 ## What is This?
 
@@ -187,7 +187,9 @@ The MCP server uses official .NET SDK APIs and CLI commands, ensuring:
     - Agent Governance Toolkit repository: https://github.com/microsoft/agent-governance-toolkit
     - Agent Governance Toolkit for .NET: https://github.com/microsoft/agent-governance-toolkit/tree/main/agent-governance-dotnet
     - Announcement: https://devblogs.microsoft.com/dotnet/announcing-agent-governance-toolkit-mcp-extensions-for-dotnet/
-  - Startup scanning, policy-based tool authorization, and response sanitization can be enabled with:
+  - Configuration for startup scanning, policy-based tool authorization, and response sanitization uses the following shape:
+
+> **Governance startup limitation:** Setting `McpGovernance:Enabled` to `true` with the full tool catalog currently **fails startup** because the toolkit scanner rejects the existing `dotnet_dev_certs.password` input property. The example below is not a working full-catalog workaround, and an allow policy does not bypass startup scanning. See the [startup restriction and operating guidance](doc/mcp-governance.md#sdk-compatibility-and-startup-restriction). Leaving governance disabled permits ordinary server use but provides no governance enforcement.
 
 ```json
 "McpGovernance": {
@@ -226,16 +228,20 @@ The .NET MCP Server acts as an intelligent middleware that:
 
 dotnet-mcp uses the official [MCP C# SDK](https://csharp.sdk.modelcontextprotocol.io/) and exercises a broad set of MCP features beyond basic tool invocation:
 
+The server uses SDK **2.3.0**, supports protocol **2026-07-28**, and retains older stdio clients, including **2025-11-25**. Async execution requires the new Tasks extension and per-request opt-in; legacy clients continue to call tools inline. See [SDK compatibility](doc/sdk-v1.1-compatibility.md) for wire-protocol differences and [governance configuration](doc/mcp-governance.md) for the existing fail-closed catalog limitation.
+
+Use `dotnet_server_capabilities` to discover the negotiated protocol and feature availability for the active request. On 2026-07-28, logging needs a per-request log level, and Sampling/Elicitation depend on the request's client capability metadata. These flags do not carry over from earlier requests. A no-connection snapshot reports implementation support, not a guarantee that a client can use each feature; see the [capability contract](doc/machine-readable-contract.md#connection-dependent-capabilities-and-tasks).
+
 | Feature | How dotnet-mcp uses it | Why |
 | ------- | ---------------------- | --- |
 | [Resources](https://modelcontextprotocol.io/specification/latest/server/resources) | Exposes `dotnet://sdk-info`, `dotnet://runtime-info`, `dotnet://templates`, `dotnet://frameworks`, and `dotnet://workspace` as read-only MCP resources. | Lets clients answer environment and workspace topology questions quickly without shelling out, and reduces token churn from repeated CLI discovery. |
 | [Prompts](https://modelcontextprotocol.io/specification/latest/server/prompts) | Publishes reusable prompts such as `create_new_webapi`, `add_package_and_restore`, and `run_tests_with_coverage`. | Gives MCP clients guided, discoverable workflows instead of rebuilding common prompt scaffolding from scratch. |
-| [Roots](https://modelcontextprotocol.io/specification/latest/client/roots) | Uses client workspace roots to auto-detect a single project or solution when the user omits an explicit path. | Improves out-of-box behavior in IDE clients and reduces the number of parameters users need to supply. |
-| [Sampling](https://modelcontextprotocol.io/specification/latest/client/sampling) | Requests client-mediated LLM summaries for build and test failures when the client supports sampling. | Keeps intelligent diagnostics inside the MCP flow without requiring separate server-side model credentials. |
-| [Elicitation](https://modelcontextprotocol.io/specification/latest/client/elicitation) | Requests explicit confirmation before destructive actions such as clean and solution removal. | Adds a human-in-the-loop safety check for operations that delete artifacts or mutate project structure. |
+| [Roots](https://modelcontextprotocol.io/specification/latest/client/roots) | Retains deprecated stdio Roots discovery to auto-detect a single project or solution when the client advertises Roots and the user omits an explicit path. | Improves out-of-box behavior in compatible IDE clients while preserving explicit-path precedence. |
+| [Sampling](https://modelcontextprotocol.io/specification/latest/client/sampling) | Retains deprecated client-mediated Sampling for build and test failure summaries when advertised and supported by the transport. Roots/Sampling MRTR replacement is deferred. | Keeps intelligent diagnostics inside the MCP flow without requiring separate server-side model credentials; successful commands and unsupported clients retain their original output. |
+| [Elicitation](https://modelcontextprotocol.io/specification/latest/client/elicitation) | Confirms project Clean, solution Remove, actual EF DatabaseDrop, CertificateClean, SecretsRemove, and SecretsClear when supported, using native MRTR, legacy elicitation, or task input. See the [confirmation policy](doc/sdk-v1.1-compatibility.md#destructive-operation-confirmation). | Only accepted, checked confirmation proceeds. EF drops still require `force=true`; dry runs do not prompt. Clients without elicitation retain unprompted behavior, so confirmation is not an authorization boundary. |
 | [Progress notifications](https://modelcontextprotocol.io/specification/latest/basic/utilities/progress) | Reports start/completion progress for long-running restore, build, test, publish, pack, tool, and workload operations. | Gives clients a better UX for slow operations and makes orchestration easier for agents that surface progress. |
-| [Tasks](https://modelcontextprotocol.io/specification/latest/basic/utilities/tasks) | Registers an `IMcpTaskStore` and marks `dotnet_project` with optional task support for long-running operations. | Enables async execution, polling, and cancellation patterns instead of forcing every long-running request to block the session. |
-| [Tools and tool metadata](https://modelcontextprotocol.io/specification/latest/server/tools) | Uses consolidated tools with rich metadata such as titles, categories, priorities, action lists, and task support declarations. | Improves discoverability, routing, and client-side presentation, especially in MCP-aware IDE integrations. |
+| [Tasks](https://github.com/modelcontextprotocol/csharp-sdk/blob/v2.3.0/docs/concepts/tasks/tasks.md) | Uses `WithTasks` with a hosting-owned, process-local in-memory store; tool handlers do not depend on storage. | Opted-in 2026-07-28 calls support task creation, polling via `tasks/get`, input updates via `tasks/update`, and cancellation via `tasks/cancel`; ordinary calls remain inline. |
+| [Tools and tool metadata](https://modelcontextprotocol.io/specification/latest/server/tools) | Uses consolidated tools with rich metadata such as titles, categories, priorities, and action lists. | Improves discoverability, routing, and client-side presentation, especially in MCP-aware IDE integrations. |
 | [Prompt and resource completion](https://modelcontextprotocol.io/specification/latest/server/utilities/completion) | Implements a completion handler so clients can autocomplete prompt and resource argument values. | Makes guided workflows faster and reduces invalid argument entry in clients that support completion UX. |
 | [Icons and server metadata](https://csharp.sdk.modelcontextprotocol.io/) | Configures server-level icons plus per-tool `IconSource`, title, and descriptive metadata across the consolidated surface. | Helps clients present the server and tool catalog more clearly, especially in visual MCP management UIs. |
 
@@ -243,9 +249,50 @@ dotnet-mcp uses the official [MCP C# SDK](https://csharp.sdk.modelcontextprotoco
 
 ### Requirements
 
-- **For Quick Install**: .NET 10 SDK
-- **For Manual Install**: .NET 10 SDK
+- **For package installation**: .NET 10 SDK or .NET 11 SDK (RC3 or later)
+- **For source builds**: .NET SDK `11.0.100-rc.3.26522.148` or a GA/servicing SDK in the 11.0.1xx feature band; `global.json` selects the latest installed compatible patch. Install the .NET 10 SDK alongside it to run both test targets.
 - Visual Studio Code, Visual Studio 2022 (v17.13+), or Claude Desktop
+
+### Runtime and SDK compatibility
+
+One package contains `net10.0` and `net11.0` builds with the same MCP tool surface. .NET 10-only machines remain supported. The .NET 11 build uses RC3 Template Engine and Hosting packages; this does not add new .NET 11-only tools or change the default .NET 10 LTS project recommendation.
+
+| Environment | Fresh installation with the selected SDK | Project support |
+| --- | --- | --- |
+| .NET 10 only | .NET 10 tool assets and runtime | .NET 10 projects |
+| .NET 11 RC3 only | .NET 11 tool assets and RC3 runtime | .NET 11 projects |
+| .NET 10 and 11 RC3 side by side, .NET 11 SDK selected | .NET 11 tool assets and runtime | .NET 10 projects with a project-local .NET 10 SDK pin, and .NET 11 projects |
+| .NET 11 GA only | Intended to use the unchanged RC3-built .NET 11 assets | GA-only execution is pending verification |
+
+Tool asset selection follows the SDK used to install or launch the tool, not simply the highest runtime installed. A `global.json` can select an older SDK. Installing .NET 11 later does not retarget an existing .NET 10 tool installation; reinstall or update it using the desired SDK. For an explicit tool installation target, `dotnet tool install` also supports `--framework net11.0`.
+
+Both `dnx` and a tool-path install were exercised against the same package on isolated .NET 10, RC3, and side-by-side installations. Neither required `--allow-roll-forward`. For a specific package version, use:
+
+```text
+dnx Community.Mcp.DotNet@<exact-version> --yes
+dotnet tool install Community.Mcp.DotNet@<exact-version> --tool-path ./tools
+```
+
+Replace `<exact-version>` with the desired published version. An exact prerelease version does not require `--prerelease`; floating prerelease selection does. Point MCP clients at the installed `dotnet-mcp` executable when using a tool-path install.
+
+The package explicitly uses `RollForward=Minor`, keeping runtime resolution within the target major version. The RC3-built package's .NET 11 runtime floor is `11.0.0-rc.3.26522.148`. RC3-to-GA is a same-major runtime transition, not a reason to require `Major` roll-forward. A compatible runtime must already be installed; roll-forward does not download one. CI automatically installs the GA SDK when published and verifies an unchanged RC3-built package on GA, while retaining exact-RC3 coverage. **GA execution is pending until GA is available.** A .NET 11-only build cannot run backward on .NET 10; the separate .NET 10 assets provide that support.
+
+The server runtime and the SDK used for project commands are separate choices. Future SDK-specific CLI features should be checked against the selected project's SDK; only features using .NET 11-only in-process APIs need the .NET 11 server build.
+
+### Opt-in NativeAOT publishing (Windows x64)
+
+The managed NuGet/`dnx` package remains the default distribution, with both `net10.0` and `net11.0` assets. To publish **the MCP server itself** as a native executable, use an x64 Windows machine with the source-build SDKs above and Visual Studio's **Desktop development with C++** workload, including its Windows SDK:
+
+```powershell
+pwsh -File .\scripts\publish-native.ps1
+pwsh -File .\scripts\test-native.ps1
+```
+
+Configure an MCP client's stdio command as the absolute path to `artifacts\native\win-x64\DotNetMcp.exe`, with no `dotnet run` arguments. Copy the **entire output directory**, including `sdk-helper`, when deploying it. Native publishing is opt-in and currently supports only `net11.0` / `win-x64`; it does not change ordinary builds or tool packaging.
+
+The native process owns the complete MCP session: tools, resources, prompts, MCP Apps, Tasks, cancellation, and existing governance behavior. Template Engine loading and the nine MSBuild project-analysis/editing operations run in a narrow managed SDK helper, not a second MCP server. **This is not an SDK-free or single-file distribution**: a .NET 11 runtime is required for the helper, and installed .NET SDKs remain necessary for project commands. Projects can still select their SDK through `global.json`.
+
+The validation script relocates the bundle and checks native PE/runtime identity, managed/native contract and SDK-operation parity, real stdio conformance, SDK 11 scenarios, and release gates. Transitive AOT analysis warnings, including governance's YamlDotNet dependency, remain visible; publishing is not a claim that arbitrary transitive reflection paths are AOT-safe. The existing [fail-closed full-catalog governance restriction](doc/mcp-governance.md#sdk-compatibility-and-startup-restriction) is unchanged. See [native validation details](doc/testing.md#windows-nativeaot-distribution-validation).
 
 ### Option 1: Quick Install (Recommended)
 
@@ -272,7 +319,7 @@ Edit your VS Code settings (`Ctrl+,` or `Cmd+,`, search for "mcp"):
     "dotnet": {
       "type": "stdio",
       "command": "dotnet",
-      "args": ["run", "--project", "/path/to/dotnet-mcp/DotNetMcp/DotNetMcp.csproj"]
+      "args": ["run", "--framework", "net11.0", "--project", "/path/to/dotnet-mcp/DotNetMcp/DotNetMcp.csproj"]
     }
   }
 }
@@ -297,7 +344,7 @@ Edit your VS Code settings (`Ctrl+,` or `Cmd+,`, search for "mcp"):
    - **Name**: `dotnet`
    - **Type**: `stdio`
    - **Command**: `dotnet`
-   - **Arguments**: `run --project C:\path\to\dotnet-mcp\DotNetMcp\DotNetMcp.csproj`
+   - **Arguments**: `run --framework net11.0 --project C:\path\to\dotnet-mcp\DotNetMcp\DotNetMcp.csproj`
 
 📖 [Full Visual Studio MCP documentation](https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers?view=vs-2022)
 
@@ -340,7 +387,7 @@ Edit your VS Code settings (`Ctrl+,` or `Cmd+,`, search for "mcp"):
   "mcpServers": {
     "dotnet": {
       "command": "dotnet",
-      "args": ["run", "--project", "/path/to/dotnet-mcp/DotNetMcp/DotNetMcp.csproj"]
+      "args": ["run", "--framework", "net11.0", "--project", "/path/to/dotnet-mcp/DotNetMcp/DotNetMcp.csproj"]
     }
   }
 }
@@ -353,7 +400,7 @@ Edit your VS Code settings (`Ctrl+,` or `Cmd+,`, search for "mcp"):
   "mcpServers": {
     "dotnet": {
       "command": "dotnet",
-      "args": ["run", "--project", "C:\\path\\to\\dotnet-mcp\\DotNetMcp\\DotNetMcp.csproj"]
+      "args": ["run", "--framework", "net11.0", "--project", "C:\\path\\to\\dotnet-mcp\\DotNetMcp\\DotNetMcp.csproj"]
     }
   }
 }
@@ -731,7 +778,21 @@ All tools include **visual icons** for improved discoverability in AI assistant 
 
 The server provides comprehensive .NET development capabilities through **consolidated MCP tools** that group related operations by domain, making it easier for AI assistants to select the right tool and compose workflows.
 
-> **Note**: The .NET MCP Server uses **consolidated tools only**. Each consolidated tool provides multiple related operations through an `action` parameter. This design improves AI orchestration and provides better semantic organization compared to having individual tools for each operation.
+> **Note**: Domain tools group related operations through an `action` parameter. Additive, restricted query companions let clients distinguish verified read-only requests using standard MCP annotations; all existing consolidated calls remain supported.
+
+### Read-Only Query Tools
+
+Prefer these tools for qualifying queries:
+
+| Tool | Allowed actions | Parameters besides `action` |
+|------|-----------------|-----------------------------|
+| `dotnet_sdk_query` | `Version`, `Info`, `ListSdks`, `ListRuntimes`, `FrameworkInfo`, `CacheMetrics` | Optional `framework`, `workingDirectory` |
+| `dotnet_project_query` | `Logs` | Required `sessionId`; optional `tailLines`, `since` |
+| `dotnet_server_metrics_query` | `Get`, `TokenSavingsGet` | None |
+
+These tools explicitly advertise read-only, idempotent, closed-world hints and reject other actions at runtime. The eight mixed domain tools retain conservative mutating/open-world hints, while metrics resets are mutating but closed-world. `dotnet_help` is also conservative because free-form help commands can invoke external tools or CLI initialization.
+
+Not every `List`, `Info`, or `Search` action qualifies: CLI initialization can modify SDK/certificate state, EF discovery can execute application code, and project analysis evaluates MSBuild. Read-only is not synonymous with offline, and annotations are hints rather than permissions or a sandbox. See [annotation rationale and action eligibility](doc/tool-surface-consolidation.md#tool-annotations-and-read-only-query-contracts).
 
 ### MCP Resources (Read-Only Context)
 
@@ -760,15 +821,27 @@ Unified interface for all project operations: **New**, **Restore**, **Build**, *
 - **Stop action**: Terminates long-running process sessions (like `dotnet run`) by session ID
 - **noBuild parameter**: Skip building before running (mirrors `dotnet run --no-build`)
 
-**Test Runner Compatibility**: The Test action automatically detects the test runner from `global.json` configuration. If `global.json` contains `{ "test": { "runner": "Microsoft.Testing.Platform" } }`, it uses the `--project` flag (MTP mode). Otherwise, it defaults to positional argument (VSTest mode) for legacy compatibility.
+**Test Runner Compatibility**: In Auto mode, the Test action honors `DOTNET_TEST_RUNNER` on .NET SDK 11+ before reading `global.json`. Recognized values are `Microsoft.Testing.Platform` and `VSTest`, case-insensitively; empty or unknown values fall through to `global.json`. MTP uses `--project`; VSTest uses a positional project argument. An explicit `testRunner` (or the deprecated legacy selector) takes precedence; on SDK 11+, the matching runner is set only in the test child process, without changing the server environment or `global.json`.
 
 You can explicitly specify the test runner using the `testRunner` parameter:
 
-- `Auto` (default) - Auto-detect from global.json
-- `MicrosoftTestingPlatform` - Use --project flag (requires .NET SDK 8+ with MTP or SDK 10+)
+- `Auto` (default) - Auto-detect from SDK-supported environment settings, then global.json
+- `MicrosoftTestingPlatform` - Use --project flag (requires .NET SDK 10+ and MTP 1.7+)
 - `VSTest` - Use positional argument (compatible with all SDK versions)
 
 The `useLegacyProjectArgument` parameter is deprecated; use `testRunner: "VSTest"` instead.
+
+**.NET 11 opt-ins:** Run accepts an `environmentVariables` string map, serialized as repeated `--environment` options in both foreground and background modes. Empty values, spaces, quotes, and embedded `=` are supported; names cannot contain `=` or control characters, and values cannot contain control characters. Format honors the existing `framework` parameter to select the target framework to analyze. These opt-ins require SDK 11+ in the command's working directory, regardless of the server's runtime.
+
+```typescript
+await callTool("dotnet_project", {
+  action: "Run", project: "MyApi/MyApi.csproj",
+  environmentVariables: { ASPNETCORE_ENVIRONMENT: "Development", LOG_LEVEL: "Debug" }
+});
+await callTool("dotnet_project", {
+  action: "Format", project: "MyApi/MyApi.csproj", framework: "net10.0"
+});
+```
 
 Example:
 
@@ -799,27 +872,24 @@ const sessionId = runResult.metadata.sessionId;
 
 // Wait a moment for the application to start...
 
-// Retrieve logs from the background session
-await callTool("dotnet_project", {
+// Retrieve logs from the background session without invoking a mutating tool
+await callTool("dotnet_project_query", {
   action: "Logs",
-  sessionId: sessionId,
-  machineReadable: true
+  sessionId: sessionId
 });
 
 // Retrieve only the last 50 lines of logs
-await callTool("dotnet_project", {
+await callTool("dotnet_project_query", {
   action: "Logs",
   sessionId: sessionId,
-  tailLines: 50,
-  machineReadable: true
+  tailLines: 50
 });
 
 // Retrieve logs since a specific timestamp
-await callTool("dotnet_project", {
+await callTool("dotnet_project_query", {
   action: "Logs",
   sessionId: sessionId,
-  since: "2024-01-01T12:00:00Z",
-  machineReadable: true
+  since: "2024-01-01T12:00:00Z"
 });
 
 // Stop the background process
@@ -872,9 +942,21 @@ await callTool("dotnet_package", {
 
 #### dotnet_solution - Solution File Management
 
-**Full parity with `dotnet sln` / `dotnet solution` CLI commands.**
+Supports solution creation and project membership through `dotnet sln` / `dotnet solution`.
 
 Manage solution files and project membership: **Create**, **Add**, **List**, **Remove**
+
+SDK 11+ also supports `format: "slnf"` with a required `parentSolution` pointing to an existing `.sln` or `.slnx`. Relative parent paths are resolved from the filter's output directory. Add/List/Remove require an explicit `.slnf` path; filters are not added to automatic solution discovery. The default Create format remains `.sln`. Analyze/Dependencies/Validate require the parent solution, not a filter.
+
+```typescript
+await callTool("dotnet_solution", {
+  action: "Create", name: "Tests", output: "filters", format: "slnf",
+  parentSolution: "../MyApp.slnx"
+});
+await callTool("dotnet_solution", {
+  action: "Add", solution: "filters/Tests.slnf", projects: ["MyApp.Tests/MyApp.Tests.csproj"]
+});
+```
 
 Examples:
 
@@ -1017,6 +1099,23 @@ await callTool("dotnet_sdk", {
 });
 ```
 
+On SDK 11+, `InstallTemplatePack` accepts `prerelease: true` to include preview versions when selecting the latest template package. An explicit `templateVersion` or inline `Package@version` still selects that exact version.
+
+The existing Project New `additionalOptions` supports the SDK 11 test templates without extra tool parameters:
+
+```typescript
+await callTool("dotnet_project", {
+  action: "New", template: "xunit", name: "MyTests", framework: "net11.0",
+  additionalOptions: "--xunit-version v3"
+});
+await callTool("dotnet_project", {
+  action: "New", template: "nunit", name: "MyNUnitTests", framework: "net11.0",
+  additionalOptions: "--test-runner Microsoft.Testing.Platform"
+});
+```
+
+The SDK's MTP template post-actions can update the applicable `global.json` to select `Microsoft.Testing.Platform`, even with `--no-restore`; inspect that change before running other test projects. The pinned RC3 templates reject these MTP options with an explicit `net10.0` target despite advertising it in help, so the examples opt in to `net11.0`. Ordinary project creation keeps the server's .NET 10 LTS default.
+
 #### dotnet_dev_certs - Developer Certificates and Secrets
 
 Manage HTTPS certificates and user secrets: **CertificateTrust**, **CertificateCheck**, **CertificateClean**, **CertificateExport**, **SecretsInit**, **SecretsSet**, **SecretsList**, **SecretsRemove**, **SecretsClear**
@@ -1047,17 +1146,21 @@ await callTool("dotnet_dev_certs", {
 
 For development or contributing:
 
+Install the RC3 baseline SDK from `global.json` or a GA/servicing SDK in the 11.0.1xx feature band. The `latestPatch` SDK policy automatically selects the latest compatible installed SDK without crossing feature bands or major versions; CI installs the selected release automatically. The repository's `NuGet.Config` adds Microsoft's public `dotnet-tools` feed because Template Engine RC3 depends on NuGet `8.0.0-rc.2448` packages that are not yet on NuGet.org. Retain your normal NuGet.org source for the other dependencies; this extra feed is needed to build, not to install the tool's bundled dependencies. The tool still requires a compatible .NET runtime.
+
 ```bash
 git clone https://github.com/jongalloway/dotnet-mcp.git
 cd dotnet-mcp
-dotnet build --project DotNetMcp/DotNetMcp.csproj
+dotnet build "$PWD/DotNetMcp/DotNetMcp.csproj"
 ```
 
 **Run the server**:
 
 ```bash
-dotnet run --project DotNetMcp/DotNetMcp.csproj
+dotnet run --framework net11.0 --project DotNetMcp/DotNetMcp.csproj
 ```
+
+Choose `--framework net10.0` instead to run the .NET 10 build. `dotnet run` requires an explicit framework for this multi-targeted project. Package consumers do not need the RC3 build SDK to run the .NET 10 assets.
 
 The server communicates via stdio transport and is designed to be invoked by MCP clients.
 
@@ -1097,12 +1200,12 @@ Key files to start with:
 ## Technology Stack
 
 - **Protocol**: [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
-- **SDK**: [MCP SDK for .NET](https://github.com/modelcontextprotocol/csharp-sdk) v1.0.0
-- **Runtime**: .NET 10.0 (target framework)
+- **SDK**: [MCP SDK for .NET](https://github.com/modelcontextprotocol/csharp-sdk) v2.3.0, with matching Tasks and Apps extensions
+- **Runtime**: .NET 10.0 and .NET 11.0 RC3 (dual-targeted tool)
 - **Transport**: stdio (standard input/output)
 - **NuGet Packages**:
-  - `Microsoft.TemplateEngine.Abstractions` & `Edge` (v10.0.101) - Template metadata
-  - `Microsoft.Build.Utilities.Core` & `Microsoft.Build` (v18.0.2) - Project validation
+  - `Microsoft.TemplateEngine.Abstractions` & `Edge` (v10.0.403 for .NET 10; v11.0.100-rc.3.26522.148 for .NET 11) - Template metadata
+  - `Microsoft.Build.Utilities.Core` & `Microsoft.Build` (v18.9.6) - Project validation
 
 ## Documentation
 
@@ -1192,7 +1295,7 @@ See [.github/copilot-instructions.md](.github/copilot-instructions.md) for devel
 ### "dnx not found"
 
 - **Cause**: .NET 10 SDK not installed
-- **Solution**: Install [.NET 10 SDK](https://dotnet.microsoft.com/download) or use manual configuration with `dotnet run`
+- **Solution**: Install the [.NET 10 or .NET 11 SDK](https://dotnet.microsoft.com/download). Source-based manual configuration additionally requires an SDK compatible with the RC3 minimum in `global.json` and an explicit `--framework`.
 
 ### "No templates found"
 
@@ -1209,7 +1312,7 @@ See [.github/copilot-instructions.md](.github/copilot-instructions.md) for devel
 - **Cause**: Test runner mismatch or SDK version incompatibility
 - **Background**: The `--project` flag is only supported by [Microsoft Testing Platform (MTP)](https://learn.microsoft.com/dotnet/core/tools/dotnet-test-mtp). The legacy [VSTest](https://learn.microsoft.com/dotnet/core/tools/dotnet-test-vstest) runner uses positional arguments instead.
 - **Solution**: The MCP server now auto-detects the test runner from `global.json`:
-  1. **Auto mode** (default): Add `{ "test": { "runner": "Microsoft.Testing.Platform" } }` to `global.json` if using MTP, otherwise it defaults to VSTest
+  1. **Auto mode** (default): On SDK 11+, recognized `DOTNET_TEST_RUNNER` values override `global.json`; otherwise add `{ "test": { "runner": "Microsoft.Testing.Platform" } }` to `global.json` for MTP. With neither setting, the default is VSTest.
   2. **Explicit mode**: Set `testRunner: "MicrosoftTestingPlatform"` or `testRunner: "VSTest"` when calling `dotnet_project` Test action
   3. **Legacy parameter**: Use `useLegacyProjectArgument: true` (deprecated, use `testRunner: "VSTest"` instead)
 - **Verify support**: Run `dotnet test --help | grep -- --project` to check if your SDK supports the `--project` flag

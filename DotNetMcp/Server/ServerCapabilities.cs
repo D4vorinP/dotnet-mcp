@@ -15,7 +15,8 @@ public sealed class ServerCapabilities
     public string ServerVersion { get; init; } = string.Empty;
 
     /// <summary>
-    /// The Model Context Protocol version being used
+    /// The negotiated Model Context Protocol version, or the maximum supported version
+    /// when queried without a connection.
     /// </summary>
     [JsonPropertyName("protocolVersion")]
     public string ProtocolVersion { get; init; } = string.Empty;
@@ -27,7 +28,8 @@ public sealed class ServerCapabilities
     public string[] SupportedCategories { get; init; } = Array.Empty<string>();
 
     /// <summary>
-    /// Feature flags indicating what capabilities the server supports
+    /// Feature flags available to the current peer. Without a connection these describe
+    /// server implementation support, subject to client negotiation.
     /// </summary>
     [JsonPropertyName("supports")]
     public ServerFeatureSupport Supports { get; init; } = new();
@@ -81,8 +83,10 @@ public sealed class ServerFeatureSupport
 
     /// <summary>
     /// Whether the server supports MCP Task augmentation for long-running operations such as
-    /// build, test, and publish. When true, AI clients can call supported tools as async tasks
-    /// and poll for completion instead of blocking on the result.
+    /// build, test, and publish through the io.modelcontextprotocol/tasks extension.
+    /// Connected snapshots require server registration, protocol 2026-07-28, and per-request
+    /// client opt-in; legacy clients call tools inline. Without a connection this reports
+    /// maximum implementation support.
     /// </summary>
     [JsonPropertyName("asyncTasks")]
     public bool AsyncTasks { get; init; }
@@ -105,8 +109,10 @@ public sealed class ServerFeatureSupport
     /// <summary>
     /// Whether the server sends MCP logging notifications to the client during tool execution.
     /// When true, clients receive informational log messages (e.g. "Building project...", "Running tests...")
-    /// via the MCP logging notification (<c>notifications/message</c>,
-    /// i.e. <c>NotificationMethods.LoggingMessageNotification</c>).
+    /// via the MCP logging notification (<c>notifications/message</c>).
+    /// Current-protocol requests must supply a _meta log level; Info messages are
+    /// sent only when that threshold permits them. Legacy requests use the session level.
+    /// Without a connection this reports implementation support.
     /// </summary>
     [JsonPropertyName("mcpLogging")]
     public bool McpLogging { get; init; }
@@ -122,6 +128,9 @@ public sealed class ServerFeatureSupport
     /// Whether the server uses MCP Sampling to request LLM completions from the client for
     /// intelligent error interpretation. When true, clients that support sampling will receive
     /// AI-assisted analysis of build and test failures.
+    /// Connected snapshots reflect the client's advertised Sampling capability: per-request
+    /// on the current protocol and session-scoped on legacy revisions.
+    /// Without a connection this reports implementation support, not an available client model.
     /// </summary>
     [JsonPropertyName("sampling")]
     public bool Sampling { get; init; }

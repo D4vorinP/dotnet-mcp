@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Extensions.Apps;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
@@ -25,7 +26,7 @@ public sealed partial class DotNetCliTools
     /// <param name="templateVersion">Optional version for template package install (used as &lt;package&gt;@&lt;version&gt;)</param>
     /// <param name="nugetSource">Optional NuGet source to use for template install (e.g., a feed URL)</param>
     /// <param name="interactive">Allows install to prompt for authentication/interaction if required</param>
-    /// <param name="force">Allows installing template packages from specified sources even if they override an existing template package</param>
+    /// <param name="force">Allows installing template packages from specified sources even if they replace an existing template package</param>
     /// <param name="framework">Specific framework to query for framework info (e.g., 'net10.0', 'net8.0')</param>
     /// <param name="forceReload">If true, bypasses cache and reloads from disk (applies to template operations)</param>
     /// <param name="filter">Filter templates by short name, name, or type substring match (case-insensitive) for ListTemplates action</param>
@@ -35,13 +36,16 @@ public sealed partial class DotNetCliTools
     /// <param name="rollForward">SDK roll-forward policy for global.json (e.g., 'latestMinor', 'latestMajor', 'disable') for ConfigureGlobalJson action</param>
     /// <param name="testRunner">Test runner to configure in global.json (e.g., 'Microsoft.Testing.Platform', 'VSTest') for ConfigureGlobalJson action</param>
     /// <param name="globalJsonPath">Path to global.json file; defaults to 'global.json' in the working directory for ConfigureGlobalJson action</param>
-    [McpServerTool(Title = ".NET SDK & Templates", Destructive = true, UseStructuredContent = true, OutputSchemaType = typeof(SdkActionResult), IconSource = "https://raw.githubusercontent.com/microsoft/fluentui-emoji/62ecdc0d7ca5c6df32148c169556bc8d3782fca4/assets/Gear/Flat/gear_flat.svg")]
+    /// <param name="prerelease">Include prerelease template versions when installing without an explicit version (SDK 11+). Only used with InstallTemplatePack.</param>
+    [McpServerTool(Title = ".NET SDK & Templates", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true, UseStructuredContent = true, OutputSchemaType = typeof(SdkActionResult), IconSource = "https://raw.githubusercontent.com/microsoft/fluentui-emoji/62ecdc0d7ca5c6df32148c169556bc8d3782fca4/assets/Gear/Flat/gear_flat.svg")]
     [McpMeta("category", "sdk")]
     [McpMeta("priority", 9.0)]
     [McpMeta("commonlyUsed", true)]
     [McpMeta("consolidatedTool", true)]
     [McpMeta("actions", JsonValue = """["Version","Info","ListSdks","ListRuntimes","ListTemplates","SearchTemplates","TemplateInfo","ClearTemplateCache","ListTemplatePacks","InstallTemplatePack","UninstallTemplatePack","FrameworkInfo","CacheMetrics","ConfigureGlobalJson"]""")]
-    [McpMeta("ui", JsonValue = """{"resourceUri": "ui://dotnet-mcp/sdk-dashboard"}""")]
+#pragma warning disable MCPEXP003 // Typed MCP Apps linkage is experimental; preserve the legacy key below.
+    [McpAppUi(ResourceUri = "ui://dotnet-mcp/sdk-dashboard")]
+#pragma warning restore MCPEXP003
     [McpMeta("ui/resourceUri", "ui://dotnet-mcp/sdk-dashboard")]
     public async partial Task<CallToolResult> DotnetSdk(
         DotnetSdkAction action,
@@ -61,10 +65,52 @@ public sealed partial class DotNetCliTools
         string? rollForward = null,
         string? testRunner = null,
         string? globalJsonPath = null,
-        McpServer? server = null)
+        McpServer? server = null,
+        bool prerelease = false)
+        => await DotnetSdkCoreAsync(action, searchTerm, templateShortName, templatePackage, templateVersion,
+            nugetSource, interactive, force, framework, forceReload, filter, maxResults, workingDirectory,
+            sdkVersion, rollForward, testRunner, globalJsonPath, server, prerelease: prerelease);
+
+    private async Task<CallToolResult> DotnetSdkCoreAsync(
+        DotnetSdkAction action,
+        string? searchTerm = null,
+        string? templateShortName = null,
+        string? templatePackage = null,
+        string? templateVersion = null,
+        string? nugetSource = null,
+        bool interactive = false,
+        bool force = false,
+        string? framework = null,
+        bool forceReload = false,
+        string? filter = null,
+        int? maxResults = null,
+        string? workingDirectory = null,
+        string? sdkVersion = null,
+        string? rollForward = null,
+        string? testRunner = null,
+        string? globalJsonPath = null,
+        McpServer? server = null,
+        bool useDashboard = true,
+        bool prerelease = false)
     {
+        object? metadata = null;
+        async Task<string> QueryTemplatesAsync()
+        {
+            var query = await TemplateEngineHelper.QueryStructuredAsync(action, forceReload, _logger, filter, maxResults, searchTerm, templateShortName);
+            metadata = query.Payload;
+            return query.Text;
+        }
+        async Task<string> QuerySdksAsync()
+        {
+            var text = await ExecuteDotNetCommand("--list-sdks");
+            if (!StructuredContentHelper.IsFailure(text))
+                metadata = await BuildListSdksWithRuntimesStructuredContentAsync(text);
+            return text;
+        }
         var textResult = await WithWorkingDirectoryAsync(workingDirectory, async () =>
         {
+            if (prerelease && action != DotnetSdkAction.InstallTemplatePack)
+                return "Error: prerelease is only used with InstallTemplatePack.";
             // Validate action parameter
             if (!ParameterValidator.ValidateAction<DotnetSdkAction>(action, out var errorMessage))
             {
@@ -77,18 +123,20 @@ public sealed partial class DotNetCliTools
                 // Use executor directly so workingDirectory is honored without changing helper method signatures
                 DotnetSdkAction.Version => await ExecuteDotNetCommand("--version"),
                 DotnetSdkAction.Info => await ExecuteDotNetCommand("--info"),
-                DotnetSdkAction.ListSdks => await ExecuteDotNetCommand("--list-sdks"),
+                DotnetSdkAction.ListSdks => await QuerySdksAsync(),
                 DotnetSdkAction.ListRuntimes => await ExecuteDotNetCommand("--list-runtimes"),
 
-                DotnetSdkAction.ListTemplates => await DotnetTemplateList(forceReload, filter, maxResults),
+                DotnetSdkAction.ListTemplates => await QueryTemplatesAsync(),
+                DotnetSdkAction.SearchTemplates when !string.IsNullOrWhiteSpace(searchTerm) => await QueryTemplatesAsync(),
+                DotnetSdkAction.TemplateInfo when !string.IsNullOrWhiteSpace(templateShortName) => await QueryTemplatesAsync(),
                 DotnetSdkAction.SearchTemplates => await HandleSearchTemplatesAction(searchTerm, forceReload),
                 DotnetSdkAction.TemplateInfo => await HandleTemplateInfoAction(templateShortName, forceReload),
                 DotnetSdkAction.ClearTemplateCache => await DotnetTemplateClearCache(server),
                 DotnetSdkAction.ListTemplatePacks => await DotnetTemplatePackList(),
-                DotnetSdkAction.InstallTemplatePack => await HandleTemplatePackInstallAction(templatePackage, templateVersion, nugetSource, interactive, force, server),
+                DotnetSdkAction.InstallTemplatePack => await HandleTemplatePackInstallAction(templatePackage, templateVersion, nugetSource, interactive, force, server, prerelease),
                 DotnetSdkAction.UninstallTemplatePack => await HandleTemplatePackUninstallAction(templatePackage, server),
-                DotnetSdkAction.FrameworkInfo => await DotnetFrameworkInfo(framework),
-                DotnetSdkAction.CacheMetrics => await DotnetCacheMetrics(),
+                DotnetSdkAction.FrameworkInfo => await DotnetFrameworkInfoCoreAsync(framework, value => metadata = value),
+                DotnetSdkAction.CacheMetrics => await DotnetCacheMetricsCore(value => metadata = value),
                 DotnetSdkAction.ConfigureGlobalJson => HandleConfigureGlobalJsonAction(sdkVersion, rollForward, testRunner, globalJsonPath),
                 _ => $"Error: Action '{action}' is not supported."
             };
@@ -98,21 +146,27 @@ public sealed partial class DotNetCliTools
         // For ListSdks, also fetch runtimes so the dashboard UI can render both
         // from a single tool-result notification (tools/call from MCP App iframes
         // is not reliably supported by all hosts).
-        SdkActionResult? structured = action switch
+        if (StructuredContentHelper.IsFailure(textResult, action == DotnetSdkAction.InstallTemplatePack ? "dotnet new install" : null))
+            return StructuredContentHelper.ApplicationError(textResult);
+        if (metadata is ApplicationErrorResult)
+            return StructuredContentHelper.ToCallToolResult(textResult, metadata, isError: true);
+        object? structured = metadata ?? (action switch
         {
             DotnetSdkAction.Version => BuildVersionStructuredContent(textResult),
-            DotnetSdkAction.ListSdks => await BuildListSdksWithRuntimesStructuredContentAsync(textResult),
             DotnetSdkAction.ListRuntimes => BuildListRuntimesStructuredContent(textResult),
-            _ => null
-        };
+            _ => (object?)null
+        });
+        if (action == DotnetSdkAction.Version && structured is null)
+            return StructuredContentHelper.ApplicationError(textResult);
 
         // When structured content is available, the SDK dashboard UI renders it visually.
         // Add a hint so the LLM avoids repeating the same data in prose.
-        var displayText = structured != null
+        var displayText = useDashboard && structured is SdkActionResult
             ? $"[This data is displayed in the SDK dashboard UI. Summarize briefly or refer the user to it rather than repeating all details.]\n\n{textResult}"
             : textResult;
 
-        return StructuredContentHelper.ToCallToolResult(displayText, structured);
+        return StructuredContentHelper.ToCallToolResult(displayText,
+            structured ?? new ActionTextResult { Action = action.ToString(), Text = textResult });
     }
 
     private async Task<string> HandleSearchTemplatesAction(string? searchTerm, bool forceReload)
@@ -143,7 +197,8 @@ public sealed partial class DotNetCliTools
         string? nugetSource,
         bool interactive,
         bool force,
-        McpServer? server = null)
+        McpServer? server = null,
+        bool prerelease = false)
     {
         if (!ParameterValidator.ValidateTemplatePackage(templatePackage, out var packageError))
         {
@@ -169,7 +224,7 @@ public sealed partial class DotNetCliTools
             return $"Error: {message}";
         }
 
-        return await DotnetTemplatePackInstall(templatePackage!, templateVersion, nugetSource, interactive, force, server);
+        return await DotnetTemplatePackInstall(templatePackage!, templateVersion, nugetSource, interactive, force, server, prerelease);
     }
 
     private async Task<string> HandleTemplatePackUninstallAction(string? templatePackage, McpServer? server = null)
@@ -354,6 +409,7 @@ public sealed partial class DotNetCliTools
     /// <param name="nugetSource">Optional NuGet source to use (feed URL or local source)</param>
     /// <param name="interactive">Allow user interaction for authentication</param>
     /// <param name="force">Allow overriding a template pack from another source</param>
+    /// <param name="prerelease">Include prerelease versions when no explicit version is specified (SDK 11+)</param>
     [McpMeta("category", "template")]
     [McpMeta("commonlyUsed", true)]
     internal async Task<string> DotnetTemplatePackInstall(
@@ -362,8 +418,11 @@ public sealed partial class DotNetCliTools
         string? nugetSource = null,
         bool interactive = false,
         bool force = false,
-        McpServer? server = null)
+        McpServer? server = null,
+        bool prerelease = false)
     {
+        if (prerelease && await SdkFeatureSupport.RequireSdk11Async("Prerelease template selection", _logger) is { } sdkError)
+            return sdkError;
         var packageExpression = !string.IsNullOrWhiteSpace(templateVersion)
             ? $"{templatePackage}@{templateVersion}"
             : templatePackage;
@@ -372,6 +431,7 @@ public sealed partial class DotNetCliTools
         if (!string.IsNullOrWhiteSpace(nugetSource)) args.Append($" --nuget-source \"{nugetSource}\"");
         if (interactive) args.Append(" --interactive");
         if (force) args.Append(" --force");
+        if (prerelease) args.Append(" --prerelease");
 
         var result = await ExecuteDotNetCommand(args.ToString());
 
@@ -435,32 +495,53 @@ public sealed partial class DotNetCliTools
     [McpMeta("category", "template")]
     [McpMeta("usesTemplateEngine", true)]
     internal Task<string> DotnetCacheMetrics()
+        => DotnetCacheMetricsCore();
+
+    private Task<string> DotnetCacheMetricsCore(Action<CacheMetricsResult>? capture = null)
     {
+        var snapshots = new CacheMetricsResult(CacheSnapshot.FromMetrics(TemplateEngineHelper.Metrics),
+            CacheSnapshot.FromMetrics(DotNetResources.GetSdkMetrics()), CacheSnapshot.FromMetrics(DotNetResources.GetRuntimeMetrics()),
+            CacheSnapshot.FromMetrics(DotNetResources.GetWorkspaceMetrics()));
+        capture?.Invoke(snapshots);
+        static string Format(CacheSnapshot snapshot) => $"Hits: {snapshot.Hits}, Misses: {snapshot.Misses}, Hit Ratio: {snapshot.HitRatio:P2}";
         var result = new StringBuilder();
         result.AppendLine("Cache Metrics:");
         result.AppendLine();
-        result.AppendLine($"Templates: {TemplateEngineHelper.Metrics}");
-        result.AppendLine($"SDK Info: {DotNetResources.GetSdkMetrics()}");
-        result.AppendLine($"Runtime Info: {DotNetResources.GetRuntimeMetrics()}");
-        result.AppendLine($"Workspace: {DotNetResources.GetWorkspaceMetrics()}");
+        result.AppendLine($"Templates: {Format(snapshots.Templates)}");
+        result.AppendLine($"SDK Info: {Format(snapshots.Sdk)}");
+        result.AppendLine($"Runtime Info: {Format(snapshots.Runtime)}");
+        result.AppendLine($"Workspace: {Format(snapshots.Workspace)}");
         return Task.FromResult(result.ToString());
     }
 
     /// <summary>
-    /// Get information about .NET framework versions, including which are LTS releases. 
+    /// Get information about known .NET framework versions, including release types and current support status.
     /// Useful for understanding framework compatibility.
     /// </summary>
     /// <param name="framework">Optional: specific framework to get info about (e.g., 'net8.0', 'net6.0')</param>
     [McpMeta("category", "framework")]
     [McpMeta("usesFrameworkHelper", true)]
     internal async Task<string> DotnetFrameworkInfo(string? framework = null)
+        => await DotnetFrameworkInfoCoreAsync(framework);
+
+    internal async Task<string> DotnetFrameworkInfoCoreAsync(string? framework, Action<FrameworkListResult>? capture = null, DateOnly? asOf = null)
     {
+        var evaluationDate = asOf ?? FrameworkHelper.EvaluationDate;
         var result = new StringBuilder();
+        var metadata = new List<FrameworkMetadata>();
+        FrameworkMetadata Describe(string fw) => FrameworkMetadata.Describe(fw, evaluationDate);
+        string LifecycleText(FrameworkMetadata info) => info.SupportStatus is null
+            ? "Support status: Unknown / not applicable"
+            : $"Support status: {info.SupportStatus}; End of support: {info.EndOfSupport?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)}";
 
         if (!string.IsNullOrEmpty(framework))
         {
+            var info = Describe(framework);
+            metadata.Add(info);
             result.AppendLine($"Framework: {framework}");
-            result.AppendLine($"Description: {FrameworkHelper.GetFrameworkDescription(framework)}");
+            result.AppendLine($"Description: {info.Description}");
+            result.AppendLine($"Release type: {info.ReleaseType ?? "Unknown / not applicable"}");
+            result.AppendLine(LifecycleText(info));
             result.AppendLine($"Is LTS: {FrameworkHelper.IsLtsFramework(framework)}");
             result.AppendLine($"Is Modern .NET: {FrameworkHelper.IsModernNet(framework)}");
             result.AppendLine($"Is .NET Core: {FrameworkHelper.IsNetCore(framework)}");
@@ -469,20 +550,17 @@ public sealed partial class DotNetCliTools
         }
         else
         {
-            var supportedModernFrameworks = FrameworkHelper.GetSupportedModernFrameworks().ToList();
+            var supportedModernFrameworks = FrameworkHelper.GetModernFrameworks(evaluationDate).ToList();
 
             // Only show preview TFMs when the SDK major version is installed.
             try
             {
                 var sdkList = await DotNetCommandExecutor.ExecuteCommandForResourceAsync("--list-sdks", _logger);
-                var hasNet11Sdk = sdkList
-                    .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                    .Any(line => line.TrimStart().StartsWith("11.", StringComparison.Ordinal));
-                if (hasNet11Sdk)
-                {
-                    supportedModernFrameworks.Insert(0, DotNetSdkConstants.TargetFrameworks.Net110);
-                }
+                supportedModernFrameworks = DotNetResources.GetSupportedModernFrameworksForResources(
+                    DotNetResources.ParseSdkListOutput(sdkList), evaluationDate);
             }
+            catch (OperationCanceledException) { throw; }
+            catch (InputRequiredException) { throw; }
             catch (Exception ex)
             {
                 // If SDK discovery fails, fall back to stable list.
@@ -492,23 +570,26 @@ public sealed partial class DotNetCliTools
             result.AppendLine("Modern .NET Frameworks (5.0+):");
             foreach (var fw in supportedModernFrameworks)
             {
-                var ltsMarker = FrameworkHelper.IsLtsFramework(fw) ? " (LTS)" : string.Empty;
-                result.AppendLine($"  {fw}{ltsMarker} - {FrameworkHelper.GetFrameworkDescription(fw)}");
+                metadata.Add(Describe(fw));
+                var info = metadata[^1];
+                result.AppendLine($"  {fw} - {info.Description}; {LifecycleText(info)}");
             }
 
             result.AppendLine();
             result.AppendLine(".NET Core Frameworks:");
             foreach (var fw in FrameworkHelper.GetSupportedNetCoreFrameworks())
             {
-                var ltsMarker = FrameworkHelper.IsLtsFramework(fw) ? " (LTS)" : string.Empty;
-                result.AppendLine($"  {fw}{ltsMarker} - {FrameworkHelper.GetFrameworkDescription(fw)}");
+                metadata.Add(Describe(fw));
+                var info = metadata[^1];
+                result.AppendLine($"  {fw} - {info.Description}; {LifecycleText(info)}");
             }
 
             result.AppendLine();
-            result.AppendLine($"Latest Recommended: {FrameworkHelper.GetLatestRecommendedFramework()}");
-            result.AppendLine($"Latest LTS: {FrameworkHelper.GetLatestLtsFramework()}");
+            result.AppendLine($"Latest Recommended: {FrameworkHelper.GetLatestRecommendedFramework(evaluationDate)}");
+            result.AppendLine($"Latest LTS: {FrameworkHelper.GetLatestLtsFramework(evaluationDate)}");
         }
 
+        capture?.Invoke(new FrameworkListResult(metadata.ToArray(), FrameworkHelper.GetLatestRecommendedFramework(evaluationDate), FrameworkHelper.GetLatestLtsFramework(evaluationDate)));
         return result.ToString();
     }
 
@@ -556,7 +637,7 @@ public sealed partial class DotNetCliTools
         return new SdkActionResult { Version = version };
     }
 
-    private static SdkListResult? BuildListSdksStructuredContent(string textResult)
+    private static SdkListResult BuildListSdksStructuredContent(string textResult)
     {
         var lines = textResult.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var sdks = lines
@@ -578,7 +659,7 @@ public sealed partial class DotNetCliTools
     /// Build structured content for ListSdks that also includes runtime data.
     /// The SDK dashboard UI needs both to render fully from a single tool-result notification.
     /// </summary>
-    private async Task<SdkActionResult?> BuildListSdksWithRuntimesStructuredContentAsync(string sdkTextResult)
+    private async Task<SdkActionResult> BuildListSdksWithRuntimesStructuredContentAsync(string sdkTextResult)
     {
         var sdkContent = BuildListSdksStructuredContent(sdkTextResult);
 
@@ -586,48 +667,21 @@ public sealed partial class DotNetCliTools
         try
         {
             var runtimeTextResult = await ExecuteDotNetCommand("--list-runtimes");
+            if (StructuredContentHelper.IsFailure(runtimeTextResult))
+                return new SdkActionResult { Sdks = sdkContent.Sdks, Warning = "Runtime discovery failed; runtime metadata is unavailable." };
 
-            // Merge both into a single object the dashboard can consume
-            var sdkLines = sdkTextResult.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            var sdks = sdkLines
-                .Where(l => !l.StartsWith("Exit Code:", StringComparison.OrdinalIgnoreCase)
-                    && !l.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
-                    && l.TrimStart().Length > 0 && char.IsDigit(l.TrimStart()[0]))
-                .Select(l =>
-                {
-                    var parts = l.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
-                    var ver = parts.Length > 0 ? parts[0] : l.Trim();
-                    var path = parts.Length > 1 ? parts[1].Trim('[', ']', ' ') : null;
-                    return new InstalledSdkInfo { Version = ver, Path = path };
-                })
-                .ToArray();
-
-            var runtimeLines = runtimeTextResult.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            var runtimes = runtimeLines
-                .Where(l => !l.StartsWith("Exit Code:", StringComparison.OrdinalIgnoreCase)
-                    && !l.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
-                    && !l.StartsWith("Command:", StringComparison.OrdinalIgnoreCase)
-                    && l.TrimStart().Length > 0 && char.IsAsciiLetter(l.TrimStart()[0]))
-                .Select(l =>
-                {
-                    var parts = l.Trim().Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
-                    var name = parts.Length > 0 ? parts[0] : string.Empty;
-                    var ver = parts.Length > 1 ? parts[1] : string.Empty;
-                    var path = parts.Length > 2 ? parts[2].Trim('[', ']', ' ') : null;
-                    return new InstalledRuntimeInfo { Name = name, Version = ver, Path = path };
-                })
-                .ToArray();
-
-            return new SdkActionResult { Sdks = sdks, Runtimes = runtimes };
+            return new SdkActionResult { Sdks = sdkContent.Sdks, Runtimes = BuildListRuntimesStructuredContent(runtimeTextResult).Runtimes };
         }
-        catch (Exception)
+        catch (OperationCanceledException) { throw; }
+        catch (InputRequiredException) { throw; }
+        catch (Exception ex)
         {
-            // If runtime fetch fails, return SDKs only — dashboard will show what it can
-            return sdkContent != null ? new SdkActionResult { Sdks = sdkContent.Sdks } : null;
+            _logger.LogWarning(ex, "Optional runtime discovery failed.");
+            return new SdkActionResult { Sdks = sdkContent.Sdks, Warning = "Runtime discovery failed; runtime metadata is unavailable." };
         }
     }
 
-    private static SdkActionResult? BuildListRuntimesStructuredContent(string textResult)
+    private static SdkActionResult BuildListRuntimesStructuredContent(string textResult)
     {
         var lines = textResult.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var runtimes = lines

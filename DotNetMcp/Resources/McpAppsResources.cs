@@ -1,4 +1,7 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+using ModelContextProtocol.Extensions.Apps;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
@@ -7,42 +10,49 @@ namespace DotNetMcp;
 /// <summary>
 /// MCP Apps UI resources (SEP-1865).
 /// Provides interactive HTML views rendered inline in hosts that support
-/// the <c>io.modelcontextprotocol/ui</c> extension.
+/// the <see cref="McpApps.ExtensionId"/> extension.
 /// </summary>
 [McpServerResourceType]
 public sealed class McpAppsResources
 {
+#pragma warning disable MCPEXP003 // Use the experimental SDK Apps constants and resource metadata contract.
+    private static readonly JsonTypeInfo<McpUiResourceMeta> UiMetaTypeInfo =
+        (JsonTypeInfo<McpUiResourceMeta>)McpApps.SerializerOptions.GetTypeInfo(typeof(McpUiResourceMeta));
+
     [McpServerResource(
         UriTemplate = "ui://dotnet-mcp/sdk-dashboard",
         Name = "sdk_dashboard_ui",
-        MimeType = "text/html;profile=mcp-app")]
+        MimeType = McpApps.HtmlMimeType)]
     [McpMeta("ui", JsonValue = """{"prefersBorder": true}""")]
     public static ResourceContents GetSdkDashboardUI() => new TextResourceContents
     {
         Uri = "ui://dotnet-mcp/sdk-dashboard",
-        MimeType = "text/html;profile=mcp-app",
+        MimeType = McpApps.HtmlMimeType,
         Text = SdkDashboardHtml,
         Meta = new JsonObject
         {
-            ["ui"] = new JsonObject { ["prefersBorder"] = true }
+            ["ui"] = JsonSerializer.SerializeToNode(
+                new McpUiResourceMeta { PrefersBorder = true }, UiMetaTypeInfo)
         }
     };
 
     [McpServerResource(
         UriTemplate = "ui://dotnet-mcp/server-metrics",
         Name = "server_metrics_ui",
-        MimeType = "text/html;profile=mcp-app")]
+        MimeType = McpApps.HtmlMimeType)]
     [McpMeta("ui", JsonValue = """{"prefersBorder": true}""")]
     public static ResourceContents GetServerMetricsUI() => new TextResourceContents
     {
         Uri = "ui://dotnet-mcp/server-metrics",
-        MimeType = "text/html;profile=mcp-app",
+        MimeType = McpApps.HtmlMimeType,
         Text = ServerMetricsDashboardHtml,
         Meta = new JsonObject
         {
-            ["ui"] = new JsonObject { ["prefersBorder"] = true }
+            ["ui"] = JsonSerializer.SerializeToNode(
+                new McpUiResourceMeta { PrefersBorder = true }, UiMetaTypeInfo)
         }
     };
+#pragma warning restore MCPEXP003
 
     /// <summary>
     /// Interactive HTML dashboard for .NET SDK information.

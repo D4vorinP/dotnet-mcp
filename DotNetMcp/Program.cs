@@ -5,9 +5,22 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol;
+using ModelContextProtocol.Extensions.Apps;
+using ModelContextProtocol.Extensions.Tasks;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+
+if (args is ["--native-info"])
+{
+    Console.WriteLine(JsonSerializer.Serialize(new NativePublishInfo(
+        RuntimeFeature.IsDynamicCodeSupported, RuntimeInformation.FrameworkDescription,
+        RuntimeInformation.ProcessArchitecture.ToString()), ServerJsonContext.Default.NativePublishInfo));
+    return;
+}
 
 var builder = Host.CreateApplicationBuilder(args);
 var governanceConfiguration = McpGovernanceConfiguration.Load(builder.Configuration);
@@ -23,8 +36,7 @@ builder.Services.AddSingleton<ConcurrencyManager>();
 // Register ProcessSessionManager as a singleton
 builder.Services.AddSingleton<ProcessSessionManager>();
 
-// Register InMemoryMcpTaskStore for async task support (MCP SDK v1.2.0 fixed #1430).
-builder.Services.AddSingleton<IMcpTaskStore, InMemoryMcpTaskStore>();
+var taskStore = new InMemoryMcpTaskStore();
 
 // Register ToolMetricsAccumulator for in-memory telemetry collection.
 // The accumulator is also captured by the telemetry filter added below.
@@ -39,6 +51,8 @@ builder.Services.AddSingleton(tokenSavingsEstimator);
 
 // Register ResourceSubscriptionManager for tracking client resource subscriptions.
 builder.Services.AddSingleton<ResourceSubscriptionManager>();
+builder.Services.AddOptions<McpServerOptions>()
+    .Configure<ResourceSubscriptionManager>((options, subscriptions) => subscriptions.Configure(options));
 
 var mcpServerBuilder = builder.Services.AddMcpServer(options =>
 {
@@ -73,12 +87,16 @@ var mcpServerBuilder = builder.Services.AddMcpServer(options =>
     };
 });
 
+#pragma warning disable MCPEXP003 // Deliberate adoption of the experimental MCP Apps extension.
 mcpServerBuilder
     .WithStdioServerTransport()
-    .WithTools<DotNetCliTools>()
+    .WithTasks(taskStore)
+    .WithDotNetCliTools()
+    .WithMcpApps()
     .WithResources<DotNetResources>()
     .WithResources<McpAppsResources>()
-    .WithPrompts<DotNetPrompts>();
+    .WithPrompts<DotNetPrompts>(ServerJson.McpOptions);
+#pragma warning restore MCPEXP003
 
 if (governanceConfiguration.Enabled)
 {
@@ -135,6 +153,15 @@ mcpServerBuilder
 // task infrastructure has no CallToolResult to return to the client.
 builder.Services.Configure<McpServerOptions>(options =>
 {
+    options.Filters.Request.ListToolsFilters.Add(
+        CachePolicy.CreateListFilter<ListToolsRequestParams, ListToolsResult>());
+    options.Filters.Request.ListPromptsFilters.Add(
+        CachePolicy.CreateListFilter<ListPromptsRequestParams, ListPromptsResult>());
+    options.Filters.Request.ListResourcesFilters.Add(
+        CachePolicy.CreateListFilter<ListResourcesRequestParams, ListResourcesResult>());
+    options.Filters.Request.ListResourceTemplatesFilters.Add(
+        CachePolicy.CreateListFilter<ListResourceTemplatesRequestParams, ListResourceTemplatesResult>());
+
     options.Filters.Request.CallToolFilters.Add(next => async (context, ct) =>
     {
         var toolName = context.Params?.Name ?? "unknown";
@@ -142,13 +169,18 @@ builder.Services.Configure<McpServerOptions>(options =>
         bool success = false;
         try
         {
-            var result = await next(context, ct);
-            success = true;
+            var result = await DotNetCommandExecutor.WithRequestCancellationAsync(ct, () => next(context, ct));
+            success = result.IsError != true;
             return result;
         }
         catch (OperationCanceledException)
         {
             // Let cancellations propagate normally — the SDK handles these for task cancellation.
+            throw;
+        }
+        catch (InputRequiredException)
+        {
+            // MRTR suspends the tool call; it is not an application failure.
             throw;
         }
         catch (McpException)
@@ -158,7 +190,7 @@ builder.Services.Configure<McpServerOptions>(options =>
         }
         catch (Exception ex)
         {
-            // Convert unhandled exceptions to a structured error result so the MCP task
+            // Convert unhandled exceptions to a tool error result so the MCP task
             // lifecycle completes with a proper error instead of "unknown error".
             // Redact the message and tool name to avoid leaking sensitive information
             // (e.g., command-line arguments embedded in exception messages).

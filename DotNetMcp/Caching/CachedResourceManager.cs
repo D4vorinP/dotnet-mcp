@@ -45,7 +45,7 @@ public class CachedResourceManager<T> : IDisposable where T : notnull
     /// <param name="defaultTtlSeconds">Default cache TTL in seconds (default: 300).</param>
     /// <param name="logger">Optional logger instance.</param>
     /// <param name="timeProvider">Optional time provider for testability (default: TimeProvider.System).</param>
-    public CachedResourceManager(string resourceName, int defaultTtlSeconds = 300, ILogger? logger = null, TimeProvider? timeProvider = null)
+    public CachedResourceManager(string resourceName, int defaultTtlSeconds = CachePolicy.DefaultTtlSeconds, ILogger? logger = null, TimeProvider? timeProvider = null)
     {
         _resourceName = resourceName;
         _defaultTtl = TimeSpan.FromSeconds(defaultTtlSeconds);
@@ -245,24 +245,12 @@ public class CachedResourceManager<T> : IDisposable where T : notnull
     public string GetJsonResponse(CachedEntry<T> entry, object additionalData, DateTimeOffset now)
     {
         ThrowIfDisposed();
-        var response = new
-        {
-            data = additionalData,
-            cache = new
-            {
-                timestamp = entry.CachedAt.ToString("O"),
-                cacheAgeSeconds = entry.CacheAgeSeconds(now),
-                cacheDurationSeconds = (int)entry.CacheDuration.TotalSeconds,
-                metrics = new
-                {
-                    hits = _metrics.Hits,
-                    misses = _metrics.Misses,
-                    hitRatio = _metrics.HitRatio
-                }
-            }
-        };
+        var response = new CachedResourceResponse(additionalData, new ResourceCacheMetadata(
+            entry.CachedAt.ToString("O"), entry.CacheAgeSeconds(now),
+            (int)entry.CacheDuration.TotalSeconds,
+            new CacheSnapshot(_metrics.Hits, _metrics.Misses, _metrics.HitRatio)));
 
-        return JsonSerializer.Serialize(response, new JsonSerializerOptions { WriteIndented = true });
+        return ServerJson.SerializeResource(response);
     }
 
     private bool _disposed = false;

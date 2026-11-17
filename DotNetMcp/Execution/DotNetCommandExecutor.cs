@@ -15,6 +15,22 @@ public static class DotNetCommandExecutor
     private static readonly int NewLineLength = Environment.NewLine.Length;
 
     internal static readonly AsyncLocal<string?> WorkingDirectoryOverride = new();
+    internal static readonly AsyncLocal<CancellationToken> RequestCancellationToken = new();
+    internal static readonly AsyncLocal<string?> TestRunnerEnvironmentOverride = new();
+
+    internal static async ValueTask<T> WithRequestCancellationAsync<T>(CancellationToken cancellationToken, Func<ValueTask<T>> action)
+    {
+        var previous = RequestCancellationToken.Value;
+        RequestCancellationToken.Value = cancellationToken;
+        try
+        {
+            return await action();
+        }
+        finally
+        {
+            RequestCancellationToken.Value = previous;
+        }
+    }
 
     internal const string MaxCpuCountEnvironmentVariable = "DOTNET_MCP_MAXCPUCOUNT";
 
@@ -51,6 +67,11 @@ public static class DotNetCommandExecutor
     /// <returns>Combined output, error, and exit code information</returns>
     public static async Task<string> ExecuteCommandAsync(string arguments, ILogger? logger = null, bool unsafeOutput = false, CancellationToken cancellationToken = default, string? workingDirectory = null)
     {
+        var requiresCancellation = cancellationToken.CanBeCanceled || RequestCancellationToken.Value.CanBeCanceled;
+        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RequestCancellationToken.Value);
+        cancellationToken = linkedCancellation.Token;
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (!SkipMaxCpuCount.Value)
             arguments = ApplyMaxCpuCount(arguments, Environment.GetEnvironmentVariable(MaxCpuCountEnvironmentVariable));
         logger?.LogDebug("Executing: dotnet {Arguments}", arguments);
@@ -86,6 +107,13 @@ public static class DotNetCommandExecutor
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        if (TestRunnerEnvironmentOverride.Value is { } runner)
+            psi.Environment["DOTNET_TEST_RUNNER"] = runner;
+
+        if (requiresCancellation)
+        {
+            ConfigureOwnedProcess(psi);
+        }
 
         if (!string.IsNullOrWhiteSpace(normalizedWorkingDirectory))
         {
@@ -146,31 +174,25 @@ public static class DotNetCommandExecutor
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
-        // Register cancellation callback to kill the process
-        using var registration = cancellationToken.Register(() =>
-        {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    logger?.LogWarning("Cancellation requested - terminating process");
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // Process already exited - expected race condition
-                logger?.LogDebug("Process already exited during cancellation");
-            }
-        });
-
         try
         {
             await process.WaitForExitAsync(cancellationToken);
         }
         catch (OperationCanceledException)
         {
-            logger?.LogWarning("Command was cancelled");
+            logger?.LogWarning("Command was cancelled - terminating process");
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                logger?.LogDebug("Process already exited during cancellation");
+            }
+            // Finish terminating the command before disposing its process.
+            await process.WaitForExitAsync(CancellationToken.None);
+            RequestCancellationToken.Value.ThrowIfCancellationRequested();
 
             // Apply security redaction to partial output unless unsafeOutput is enabled
             var partialOutput = output.ToString().TrimEnd();
@@ -384,6 +406,7 @@ public static class DotNetCommandExecutor
             psi.WorkingDirectory = normalizedWorkingDirectory;
         }
 
+        ConfigureOwnedProcess(psi);
         var process = new Process { StartInfo = psi };
 
         try
@@ -400,5 +423,16 @@ public static class DotNetCommandExecutor
             process.Dispose();
             throw new InvalidOperationException($"dotnet command could not be started: {ex.Message}", ex);
         }
+
+    }
+
+    internal static void ConfigureOwnedProcess(ProcessStartInfo startInfo)
+    {
+        // Shared MSBuild servers cannot be terminated safely with an owned process tree.
+        startInfo.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "false";
+        startInfo.Environment["MSBUILDUSESERVER"] = "0";
+        startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+        startInfo.Environment["MSBUILDNOINPROCNODE"] = "0";
+        startInfo.Environment["DOTNET_CLI_USE_MSBUILDNOINPROCNODE"] = "0";
     }
 }

@@ -82,7 +82,7 @@ public class ProjectAnalysisHelperTests
 
             Assert.NotNull(result);
             using var json = JsonDocument.Parse(result);
-            Assert.True(json.RootElement.GetProperty("success").GetBoolean());
+            Assert.True(json.RootElement.GetProperty("success").GetBoolean(), result);
             Assert.Equal(projectFile, json.RootElement.GetProperty("projectPath").GetString());
             Assert.Equal("Test", json.RootElement.GetProperty("projectName").GetString());
             Assert.True(json.RootElement.TryGetProperty("targetFrameworks", out _));
@@ -260,10 +260,106 @@ public class ProjectAnalysisHelperTests
     }
 
     [Fact]
+    public async Task ValidateProjectAsync_WithSdkMissingTargetFramework_RejectsProject()
+    {
+        var projectFile = CreateTempProject("""<Project Sdk="Microsoft.NET.Sdk" />""");
+        try
+        {
+            var result = await ProjectAnalysisHelper.ValidateProjectAsync(projectFile, _logger);
+
+            using var json = JsonDocument.Parse(result);
+            if (json.RootElement.GetProperty("success").GetBoolean())
+            {
+                Assert.Equal(projectFile, json.RootElement.GetProperty("projectPath").GetString());
+                Assert.False(json.RootElement.GetProperty("isValid").GetBoolean(), result);
+                Assert.Collection(json.RootElement.GetProperty("errors").EnumerateArray(),
+                    error => Assert.Equal("No target framework specified", error.GetString()));
+                Assert.Equal(JsonValueKind.Array, json.RootElement.GetProperty("warnings").ValueKind);
+                Assert.Equal(JsonValueKind.Array, json.RootElement.GetProperty("recommendations").ValueKind);
+                Assert.False(json.RootElement.TryGetProperty("error", out _), result);
+            }
+            else
+            {
+                var error = Assert.IsType<string>(json.RootElement.GetProperty("error").GetString());
+                Assert.StartsWith("Error validating project: ", error);
+                Assert.False(string.IsNullOrWhiteSpace(error["Error validating project: ".Length..]), result);
+                Assert.False(json.RootElement.TryGetProperty("isValid", out _), result);
+                Assert.False(json.RootElement.TryGetProperty("errors", out _), result);
+            }
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(projectFile)!, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("net8.0", "2026-11-10", false)]
+    [InlineData("net8.0", "2026-11-11", true)]
+    [InlineData("net8.0-windows", "2026-11-10", false)]
+    [InlineData("net8.0-windows", "2026-11-11", true)]
+    [InlineData("net8.0-windows10.0.19041.0", "2026-11-10", false)]
+    [InlineData("net8.0-windows10.0.19041.0", "2026-11-11", true)]
+    public async Task ValidateProjectAsync_HistoricalLtsGetsEolWarningAfterSupportEnds(string framework, string date, bool isEol)
+    {
+        var projectFile = CreateTempProject($"""
+            <Project>
+              <PropertyGroup>
+                <TargetFramework>{framework}</TargetFramework>
+                <OutputType>Exe</OutputType>
+                <Nullable>enable</Nullable>
+              </PropertyGroup>
+            </Project>
+            """);
+        try
+        {
+            using var json = JsonDocument.Parse(
+                await ProjectAnalysisHelper.ValidateProjectAsync(projectFile, _logger, DateOnly.Parse(date)));
+            Assert.True(json.RootElement.GetProperty("success").GetBoolean());
+            var warnings = json.RootElement.GetProperty("warnings").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Equal(isEol, warnings.Any(warning => warning?.Contains("out of support (EOL)", StringComparison.Ordinal) == true));
+            var recommendations = json.RootElement.GetProperty("recommendations").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Equal(isEol, recommendations.Any(recommendation =>
+                recommendation?.Contains("Latest LTS: net10.0", StringComparison.Ordinal) == true));
+            if (isEol)
+            {
+                Assert.Contains($"Target framework '{framework}' is out of support (EOL).", warnings);
+                Assert.Contains($"Upgrade '{framework}' to a supported framework. Latest LTS: net10.0", recommendations);
+            }
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(projectFile)!, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ValidateProjectAsync_WithMalformedProject_ReturnsEvaluationError()
+    {
+        var projectFile = CreateTempProject("<Project>");
+        try
+        {
+            var result = await ProjectAnalysisHelper.ValidateProjectAsync(projectFile, _logger);
+
+            using var json = JsonDocument.Parse(result);
+            Assert.False(json.RootElement.GetProperty("success").GetBoolean(), result);
+            var error = Assert.IsType<string>(json.RootElement.GetProperty("error").GetString());
+            Assert.StartsWith("Error validating project: ", error);
+            Assert.False(string.IsNullOrWhiteSpace(error["Error validating project: ".Length..]), result);
+            Assert.False(json.RootElement.TryGetProperty("isValid", out _), result);
+            Assert.False(json.RootElement.TryGetProperty("errors", out _), result);
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(projectFile)!, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ValidateProjectAsync_WithMissingTargetFramework_ReturnsErrors()
     {
         var projectFile = CreateTempProject("""
-            <Project Sdk="Microsoft.NET.Sdk">
+            <Project>
               <PropertyGroup>
               </PropertyGroup>
             </Project>
@@ -452,11 +548,12 @@ public class ProjectAnalysisHelperTests
 
         try
         {
-            var result = await ProjectAnalysisHelper.GetPropertyAsync(projectFile, "OutputType", _logger);
+            var result = await ProjectAnalysisHelper.GetPropertyAsync(projectFile, "DotNetMcpUnsetTestProperty", _logger);
 
             var json = JsonDocument.Parse(result);
             Assert.True(json.RootElement.GetProperty("success").GetBoolean());
-            Assert.Equal("OutputType", json.RootElement.GetProperty("propertyName").GetString());
+            Assert.Equal("DotNetMcpUnsetTestProperty", json.RootElement.GetProperty("propertyName").GetString());
+            Assert.Equal(string.Empty, json.RootElement.GetProperty("propertyValue").GetString());
             Assert.False(json.RootElement.GetProperty("isSet").GetBoolean());
         }
         finally
@@ -520,11 +617,11 @@ public class ProjectAnalysisHelperTests
 
         try
         {
-            var result = await ProjectAnalysisHelper.RemovePropertyAsync(projectFile, "OutputType", _logger);
+            var result = await ProjectAnalysisHelper.RemovePropertyAsync(projectFile, "DotNetMcpUnsetTestProperty", _logger);
 
             var json = JsonDocument.Parse(result);
             Assert.True(json.RootElement.GetProperty("success").GetBoolean());
-            Assert.Equal("OutputType", json.RootElement.GetProperty("propertyName").GetString());
+            Assert.Equal("DotNetMcpUnsetTestProperty", json.RootElement.GetProperty("propertyName").GetString());
             Assert.False(json.RootElement.GetProperty("removed").GetBoolean());
         }
         finally

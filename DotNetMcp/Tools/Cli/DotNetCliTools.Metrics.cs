@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ModelContextProtocol.Extensions.Apps;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
@@ -18,22 +19,26 @@ public sealed partial class DotNetCliTools
     /// No PII is stored; only tool names and timing data are tracked.
     /// </summary>
     /// <param name="action">The metrics operation to perform: Get (return current snapshot) or Reset (clear all counters)</param>
-    [McpServerTool(Title = "Server Metrics", ReadOnly = false, Idempotent = false, UseStructuredContent = true, IconSource = "https://raw.githubusercontent.com/microsoft/fluentui-emoji/62ecdc0d7ca5c6df32148c169556bc8d3782fca4/assets/Bar%20Chart/Flat/bar_chart_flat.svg")]
+    [McpServerTool(Title = "Server Metrics", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false, UseStructuredContent = true, IconSource = "https://raw.githubusercontent.com/microsoft/fluentui-emoji/62ecdc0d7ca5c6df32148c169556bc8d3782fca4/assets/Bar%20Chart/Flat/bar_chart_flat.svg")]
     [McpMeta("category", "telemetry")]
     [McpMeta("priority", 5.0)]
     [McpMeta("consolidatedTool", true)]
     [McpMeta("actions", JsonValue = """["Get","TokenSavingsGet","TokenSavingsReset","Reset"]""")]
-    [McpMeta("ui", JsonValue = """{"resourceUri": "ui://dotnet-mcp/server-metrics"}""")]
+#pragma warning disable MCPEXP003 // Typed MCP Apps linkage is experimental; preserve the legacy key below.
+    [McpAppUi(ResourceUri = "ui://dotnet-mcp/server-metrics")]
+#pragma warning restore MCPEXP003
     [McpMeta("ui/resourceUri", "ui://dotnet-mcp/server-metrics")]
     public partial Task<CallToolResult> DotnetServerMetrics(DotnetServerMetricsAction action)
     {
+        if (!ParameterValidator.ValidateAction<DotnetServerMetricsAction>(action, out var actionError))
+            return Task.FromResult(StructuredContentHelper.ApplicationError($"Error: {actionError}"));
         if ((_metricsAccumulator is null) && action is DotnetServerMetricsAction.Get or DotnetServerMetricsAction.Reset)
         {
             var error = ErrorResultFactory.ReturnCapabilityNotAvailable(
                 "server metrics",
                 "Metrics accumulator is not registered. Ensure ToolMetricsAccumulator is registered in the DI container.",
                 alternatives: null);
-            return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(error)));
+            return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(error), error, isError: true));
         }
 
         if ((_tokenSavingsAccumulator is null || _tokenSavingsEstimator is null) && action is DotnetServerMetricsAction.TokenSavingsGet or DotnetServerMetricsAction.TokenSavingsReset)
@@ -42,7 +47,7 @@ public sealed partial class DotNetCliTools
                 "token savings metrics",
                 "Token savings services are not registered. Ensure TokenSavingsAccumulator and TokenSavingsEstimator are registered in the DI container.",
                 alternatives: null);
-            return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(error)));
+            return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(error), error, isError: true));
         }
 
         switch (action)
@@ -83,7 +88,6 @@ public sealed partial class DotNetCliTools
                 return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(tokenResponse), tokenResponse));
 
             case DotnetServerMetricsAction.Get:
-            default:
                 var snapshot = _metricsAccumulator!.GetSnapshot();
                 var metricsResponse = new ServerMetricsResponse
                 {
@@ -96,6 +100,8 @@ public sealed partial class DotNetCliTools
                     TokenSavingsEnabled = _tokenSavingsAccumulator is not null && _tokenSavingsEstimator is not null
                 };
                 return Task.FromResult(StructuredContentHelper.ToCallToolResult(ErrorResultFactory.ToJson(metricsResponse), metricsResponse));
+            default:
+                throw new ArgumentOutOfRangeException(nameof(action));
         }
     }
 }
