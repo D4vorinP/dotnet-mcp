@@ -25,12 +25,12 @@ Native and managed tool/resource/prompt discovery, all nine MSBuild operations, 
 
 ### MCP hosting and protocol
 
-- **ModelContextProtocol** (v2.3.0): stdio hosting, tool discovery, MRTR, resources, prompts, and legacy-client compatibility.
-- **ModelContextProtocol.Extensions.Tasks** (v2.3.0): `WithTasks`, `IMcpTaskStore`, and `InMemoryMcpTaskStore` in the extension namespace. Hosting passes one process-local in-memory store to `WithTasks`; tool handlers and capability reporting do not inject the store. Task records do not survive a server restart.
-- **ModelContextProtocol.Extensions.Apps** (v2.3.0): `WithMcpApps` registration and MCP Apps tool/resource metadata. See [MCP Apps](mcp-apps.md) for the UI resource contract.
+- **ModelContextProtocol** (v2.4.0): stdio hosting, tool discovery, MRTR, resources, prompts, and legacy-client compatibility.
+- **ModelContextProtocol.Extensions.Tasks** (v2.4.0): `WithTasks`, `IMcpTaskStore`, and `InMemoryMcpTaskStore` in the extension namespace. Hosting passes one process-local in-memory store to `WithTasks`; tool handlers and capability reporting do not inject the store. Task records do not survive a server restart.
+- **ModelContextProtocol.Extensions.Apps** (v2.4.0): `WithMcpApps` registration and MCP Apps tool/resource metadata. See [MCP Apps](mcp-apps.md) for the UI resource contract.
 - **Microsoft.AgentGovernance.Extensions.ModelContextProtocol** (v5.0.0): opt-in policy enforcement and response sanitization. See [governance configuration](mcp-governance.md) for its fail-closed startup restriction on the current catalog.
 
-The SDK 2.0 migration adopted MCP 2026-07-28; the current hosting and extension packages are 2.3.0. These are MCP SDK versions, not .NET SDK versions.
+The SDK 2.0 migration adopted MCP 2026-07-28; the current hosting and extension packages are 2.4.0. These are MCP SDK versions, not .NET SDK versions.
 
 Tasks require MCP 2026-07-28 and `io.modelcontextprotocol/tasks` opt-in on each request. Earlier clients use ordinary inline calls, not the removed experimental Tasks API. Task cancellation flows through the tool filter to command execution, workspace Roots discovery, Sampling, and pending confirmation. Cancellation interrupts input waits instead of entering their normal best-effort fallbacks.
 
@@ -46,10 +46,10 @@ See [SDK compatibility](sdk-v1.1-compatibility.md) for confirmation, deprecated 
 
 ### Template Engine
 
-- **Microsoft.TemplateEngine.Abstractions** (v10.0.403 on `net10.0`; v11.0.100-rc.3.26522.148 on `net11.0`)
+- **Microsoft.TemplateEngine.Abstractions** (v11.0.100 on both `net10.0` and `net11.0`)
 - **Microsoft.TemplateEngine.Edge** (same target-specific versions)
 
-The server and tests target both frameworks. Hosting follows the same split: 10.0.14 on .NET 10 and 11.0.0-rc.3.26522.148 on .NET 11. The .NET 11 dependency graph uses NuGet 8.0.0-rc.2448; the direct .NET 10 NuGet.Frameworks reference remains 7.9.0. `NuGet.Config` adds Microsoft's public `dotnet-tools` feed for the RC3 NuGet dependencies that are not yet available on NuGet.org. The packed tool includes its dependencies, so consumer installs do not need that feed.
+The server and tests target both frameworks. Hosting uses 11.0.0 on both targets, and both dependency graphs use the explicit NuGet.Frameworks 8.0.0 reference required by TemplateEngine 11.0.100. `NuGet.Config` adds Microsoft's public `dotnet-tools` feed for TemplateEngine's prerelease NuGet 8 dependencies. The packed tool includes its dependencies, so consumer installs do not need that feed.
 
 Both builds expose the same tool surface. Project/template defaults remain .NET 10 LTS, independently of the latest supported GA recommendation: framework metadata recommends .NET 11 STS starting at its GA date, while the latest LTS remains .NET 10. The server runtime does not determine the SDK used for project CLI commands: a project-local `global.json` can select .NET 10 while the server runs on .NET 11.
 
@@ -86,7 +86,7 @@ Run builds the same safely quoted repeated `--environment KEY=VALUE` arguments f
 
 Test Auto selection honors recognized, case-insensitive `DOTNET_TEST_RUNNER` values only on supporting SDKs, then uses `global.json`, then defaults to VSTest. Unknown or empty values do not select a runner. Explicit `testRunner` and the legacy selector retain precedence; SDK 11+ child execution receives the corresponding runner via request-scoped environment state, restored after execution. No global environment or configuration files are rewritten.
 
-Template installation `prerelease: true` includes preview versions only for automatic selection. Explicit versions remain exact; successful installations retain existing template cache invalidation and resource notifications. xUnit v3 and NUnit-on-MTP creation use Project New's existing `additionalOptions` and template-option discovery. On the pinned RC3 SDK, select `framework="net11.0"` explicitly: MTP generation with `net10.0` fails despite the help listing that framework. SDK template post-actions can update the applicable `global.json` test runner even when restore is skipped; this is a template side effect, not server-side test-runner detection rewriting configuration.
+Template installation `prerelease: true` includes preview versions only for automatic selection. Explicit versions remain exact; successful installations retain existing template cache invalidation and resource notifications. xUnit v3 and NUnit-on-MTP creation use Project New's existing `additionalOptions` and template-option discovery. SDK template post-actions can update the applicable `global.json` test runner even when restore is skipped; this is a template side effect, not server-side test-runner detection rewriting configuration.
 
 Some .NET 11 behavior remains SDK-owned: an inherited `Configuration` supplies omitted `-c` defaults (explicit options win), watch crash recovery occurs on relevant file changes, and container publishing selects platform-native runtimes with Docker/Podman fallbacks. Set `LocalRegistry` in the project or publish profile to force a container runtime. The server does not implement a competing selector or restart loop.
 
